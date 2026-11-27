@@ -1,2 +1,137 @@
-# tps-media
-TP-7 inspired turntable media popup &amp; Cava bar visualizer plugin, with BPM sync, platter scrubbing, and per-tab Zen Browser MPRIS.
+# TP-S Media
+
+A Teenage Engineering TP-7 inspired media deck popup and mirrored Cava bar visualizer plugin for **Omarchy** (Quickshell + Hyprland).
+
+<table>
+  <tr>
+    <td align="center"><strong>Dark Theme (Mirror Chrome)</strong></td>
+    <td align="center"><strong>Light Theme (Satin Steel)</strong></td>
+  </tr>
+  <tr>
+    <td><img src="assets/tps_darkmode_example.png" alt="TP-S Media dark mode preview" /></td>
+    <td><img src="assets/tps_lightmode_example.png" alt="TP-S Media light mode preview" /></td>
+  </tr>
+</table>
+
+## Features
+
+- **Per-Player Cava Bar Visualizer** — 12-bar mirrored waveform on horizontal or vertical bars, isolated directly to the active player's PipeWire output stream rather than system-wide audio. Smoothly transitions to a pause glyph when playback stops.
+- **Interactive Turntable Platter** — Rotating vinyl disc with tilted album art, split radial seam, and CNC spanner-pin metal hub. Drag the platter rim to scrub (`30s` per full revolution), hover to slow down in fixed mode, or click the center hub to play/pause.
+- **BPM Sync Mode** — Built-in onset autocorrelation BPM estimator (`tps-cava-bridge.py --bpm`) that syncs platter rotation to 1 full spin per 4 beats and pulses the active player rail LED on the beat.
+- **Hardware OLED Display** — Smooth horizontal marquee, elapsed/total timestamps (`live` badge for streams, collapsed total for 1h+ tracks until scrubbing), cover-glass sheen, optional CRT scanlines, and click-to-focus via Hyprland IPC.
+- **2D Rolling Transitions & Multi-Player Rail** — Vertical slide when switching players (with automatic playback handoff) and horizontal slide when skipping tracks, paired with a scrollable left-side LED status rail.
+- **Dual Optical Faders & Mode Pocket** — Tangent-aligned shuffle/repeat matte pads alongside twin ribbed lightpipe slots (interactive volume fader + live Cava VU meter) with an engraved 70% calibration hairline.
+- **Adaptive Finishes & Optional Phosphor Bloom** — Automatically switches between dark mirror chrome and silver satin steel to match your Omarchy theme, with configurable zero-offset Kitty-style glow.
+- **Optional Per-Tab Zen Browser Bridge** — Exposes individual Zen Browser media tabs as separate MPRIS players with per-tab volume, repeat, seeking, and tab focusing.
+
+## Dependencies
+
+**Core plugin:**
+- Omarchy (Quickshell) & Hyprland (`hyprctl`)
+- `cava`
+- `python3`
+- PipeWire CLI tools (`pw-record`, `pw-link`, `pw-dump`)
+- A Nerd Font (for transport and fallback glyphs)
+
+**Optional Zen Browser bridge:**
+- `python-gobject`
+- Zen Browser (Gecko `140.0+`)
+
+```bash
+sudo pacman -S cava pipewire python python-gobject
+```
+
+## Installation
+
+1. Install and enable the plugin with Omarchy:
+
+```bash
+omarchy plugin add [https://github.com/sttteampunk/tps-media.git](https://github.com/sttteampunk/tps-media.git) --enable
+```
+
+2. Add `"sttteampunk.tps-media"` to your bar widget list in `~/.config/omarchy/shell.json`, then restart the shell:
+
+```bash
+omarchy restart shell
+```
+
+## Controls
+
+### Status Bar
+| Input | Action |
+| :--- | :--- |
+| Left click | Toggle TP-S popup deck |
+| Right click | Play / Pause |
+| Middle click | Focus active player window (and raise tab if using Zen bridge) |
+| Scroll wheel | Adjust active player volume (`±5%`) |
+
+### Popup Deck
+| Input | Action |
+| :--- | :--- |
+| Drag platter rim | Scrub track position (`30s` per revolution) |
+| Click center hub | Play / Pause |
+| Click OLED display | Focus active player window / raise Zen tab |
+| Left rail pills / `▲` `▼` | Switch active player (transfers playback if playing) |
+| Bottom-right pocket pads | Toggle Shuffle / cycle Repeat (`None` → `Playlist` → `Track`) |
+| Volume fader (left slot) | Drag or scroll to set volume; right-click to mute/unmute |
+
+## Configuration
+
+All options are optional and live under the plugin entry in `~/.config/omarchy/shell.json`:
+
+```json
+{
+  "plugins": {
+    "sttteampunk.tps-media": {
+      "platterSpeedMode": "bpm",
+      "deckScale": 1.0,
+      "bloom": true,
+      "bloomIntensity": 1.0,
+      "oledScanlines": true,
+      "hubFinish": "auto"
+    }
+  }
+}
+```
+
+| Option | Default | Values | Description |
+| :--- | :--- | :--- | :--- |
+| `platterSpeedMode` | `"fixed"` | `"fixed"`, `"bpm"` | Constant vinyl rotation (`"fixed"`) or live tempo-synced rotation + pulsing rail LED (`"bpm"`). |
+| `platterSpeed` | `200` | Number (`deg/s`) | Rotation speed in `"fixed"` mode (`200°/s` ≈ 33⅓ RPM), and fallback speed in `"bpm"` mode before tempo locks in. |
+| `platterHoverSpeed` | `96` | Number (`deg/s`) | Reduced rotation speed while hovering the platter in `"fixed"` mode (ignored in `"bpm"` mode). |
+| `deckScale` | `1.0` | `0.75` – `2.0` | Uniformly scales the `315×336` popup deck, typography, Canvas geometry, and popup padding. |
+| `bloom` | `false` | Boolean | Master toggle for zero-offset phosphor glow across the bar widget and popup. |
+| `bloomIntensity` | `1.0` | `0.0` – `2.0` | Scales glow opacity, blur spread, and solid-element bloom scale. `0` disables bloom. |
+| `bloomStatusBar` | `true` | Boolean | Glow behind the status-bar Cava waveform when `bloom` is enabled (disabled on light themes). |
+| `bloomOled` | `true` | Boolean | Glow behind OLED title and timestamp glyphs when `bloom` is enabled. |
+| `bloomFaders` | `true` | Boolean | Glow behind the volume and Cava lightpipe bars (luminance-gated on light themes). |
+| `bloomProgress` | `true` | Boolean | Glow behind the platter progress ring (disabled while scrubbing on light themes). |
+| `bloomRail` | `true` | Boolean | Glow behind active and background-playing rail LEDs (luminance-gated on light themes). |
+| `oledScanlines` | `true` | Boolean | Enables `2px`-pitch CRT scanlines over the OLED display. |
+| `hubFinish` | `"auto"` | `"auto"`, `"black"`, `"silver"` | Selects the center hub material: dark mirror chrome (`"black"`), satin steel (`"silver"`), or theme-matched (`"auto"`). |
+
+## Optional: Per-Tab Zen Browser Bridge
+
+By default, Zen Browser exposes only a single MPRIS player. The optional bridge inside `zen-bridge/` exposes every media tab independently and suppresses the duplicate native Zen player automatically.
+
+1. Register the native messaging host (writes `~/.mozilla/native-messaging-hosts/sttteampunk.tps_zen.json`, no `sudo` required):
+
+```bash
+~/.config/omarchy/plugins/sttteampunk.tps-media/zen-bridge/install-host.sh
+```
+
+2. Download the Mozilla-signed extension from the [latest release](https://github.com/sttteampunk/tps-media/releases/latest) ([`997e80c43bf1465c95ea-1.0.0.xpi`](https://github.com/sttteampunk/tps-media/releases/download/v1.0.0/997e80c43bf1465c95ea-1.0.0.xpi)) and drag-and-drop it into Zen's `about:addons` page.
+3. Reload any already-open media tabs.
+
+*The complete, unminified source of the signed extension is included in [`zen-bridge/extension/`](zen-bridge/extension/) for inspection.*
+
+### Removing the Zen Bridge
+Remove the add-on from `about:addons` in Zen and delete the native messaging manifest:
+
+```bash
+rm -f ~/.mozilla/native-messaging-hosts/sttteampunk.tps_zen.json
+```
+
+## License
+
+[MIT](LICENSE)
