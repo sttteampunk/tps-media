@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "sttteampunk.tps-media",
+  "name": "TP-S Media",
+  "version": "1.0.0",
+  "author": "sttteampunk",
+  "description": "MPRIS-driven cava visualizer bar widget with a TP-S turntable popup player",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "TP-S Media",
+    "description": "Mirrored cava bar visualizer and TP-S popup player",
+    "category": "Media",
+    "allowMultiple": false
+  }
+}
