@@ -1,6 +1,10 @@
-# TP-S Media
-
-A Teenage Engineering TP-7 inspired media deck popup and mirrored Cava bar visualizer plugin for **Omarchy** (Quickshell + Hyprland).
+<div align="center">
+  <h1>TP-S Media</h1>
+  <p>
+    <img src="preview.png" alt="TP-S Media preview" />
+  </p>
+  <p>A Teenage Engineering TP-7 inspired media deck popup and mirrored Cava bar visualizer plugin for <strong>Omarchy</strong> (Quickshell + Hyprland).</p>
+</div>
 
 <table>
   <tr>
