@@ -127,11 +127,27 @@ By default, Zen Browser exposes only a single MPRIS player. The optional bridge 
 ### Permissions & Privacy
 The Zen extension requests `nativeMessaging`, `tabs`, and `<all_urls>` solely to read `<audio>`/`<video>` playback state and `MediaSession` metadata on active tabs and forward them locally over stdio to `tps-zen-host.py` (which publishes them on your session D-Bus). Nothing is persisted to disk or sent over the network.
 
-### Removing the Zen Bridge
-Remove the add-on from `about:addons` in Zen and delete the native messaging manifest:
+## Removal
+
+1. Disable and remove the plugin with Omarchy:
+
+```bash
+omarchy plugin remove sttteampunk.tps-media
+```
+
+*(You can also remove it from **Setup > Plugins > Remove** in the Omarchy menu.)*
+
+2. If you added a custom widget block in `~/.config/omarchy/shell.json`, remove the entry with `"id": "sttteampunk.tps-media"`, then restart the shell:
+
+```bash
+omarchy restart shell
+```
+
+3. **If you installed the optional Zen Browser bridge**, remove the **TP-S Zen Media Bridge** add-on from Zen's `about:addons` page and delete the native messaging manifest:
 
 ```bash
 rm -f ~/.mozilla/native-messaging-hosts/sttteampunk.tps_zen.json
+```
 ```
 
 ## License
