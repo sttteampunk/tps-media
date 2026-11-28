@@ -77,21 +77,20 @@ omarchy restart shell
 
 ## Configuration
 
-All options are optional and live under the plugin entry in `~/.config/omarchy/shell.json`:
+All options are optional and go directly inside the widget's object entry in `~/.config/omarchy/shell.json` (in whichever bar section array you placed it, such as `"centerEnd"`):
 
 ```json
-{
-  "plugins": {
-    "sttteampunk.tps-media": {
-      "platterSpeedMode": "bpm",
-      "deckScale": 1.0,
-      "bloom": true,
-      "bloomIntensity": 1.0,
-      "oledScanlines": true,
-      "hubFinish": "auto"
-    }
+"centerEnd": [
+  {
+    "id": "sttteampunk.tps-media",
+    "platterSpeedMode": "bpm",
+    "deckScale": 1.0,
+    "bloom": true,
+    "bloomIntensity": 1.0,
+    "oledScanlines": true,
+    "hubFinish": "auto"
   }
-}
+]
 ```
 
 | Option | Default | Values | Description |
