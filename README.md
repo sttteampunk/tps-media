@@ -125,6 +125,9 @@ By default, Zen Browser exposes only a single MPRIS player. The optional bridge 
 
 *The complete, unminified source of the signed extension is included in [`zen-bridge/extension/`](zen-bridge/extension/) for inspection.*
 
+### Permissions & Privacy
+The Zen extension requests `nativeMessaging`, `tabs`, and `<all_urls>` solely to read `<audio>`/`<video>` playback state and `MediaSession` metadata on active tabs and forward them locally over stdio to `tps-zen-host.py` (which publishes them on your session D-Bus). Nothing is persisted to disk or sent over the network.
+
 ### Removing the Zen Bridge
 Remove the add-on from `about:addons` in Zen and delete the native messaging manifest:
 
