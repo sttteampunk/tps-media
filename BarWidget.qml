@@ -106,6 +106,7 @@ BarWidget {
     syncCavaBridge()
   }
   Component.onDestruction: {
+    cavaRetryTimer.stop()
     cavaProc.running = false
     if (registeredBar && typeof registeredBar.unregisterClickTarget === "function") {
       registeredBar.unregisterClickTarget(root)
@@ -482,9 +483,11 @@ BarWidget {
   readonly property int barCount: 12
   readonly property string cavaConfigPath: String(Qt.resolvedUrl("cava.conf")).replace(/^file:\/\//, "")
   readonly property string cavaBridgePath: String(Qt.resolvedUrl("tps-cava-bridge.py")).replace(/^file:\/\//, "")
+  readonly property int cavaMaxRetries: 3
   property string runningStreamKey: ""
   property string runningBridgeMode: ""
   property bool cavaRestartPending: false
+  property int cavaRetryCount: 0
   property var cavaBars: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   property real cavaLevel: 0
   property real detectedBpm: 0
@@ -517,7 +520,9 @@ BarWidget {
   function syncCavaBridge() {
     if (!isPlaying) {
       cavaRestartTimer.stop()
+      cavaRetryTimer.stop()
       cavaRestartPending = false
+      cavaRetryCount = 0
       resetSpectrum()
       detectedBpm = 0
       if (cavaProc.running) cavaIdleTimer.restart()
@@ -527,12 +532,15 @@ BarWidget {
     cavaIdleTimer.stop()
     var key = activeStreamKey
     if (!key) {
+      cavaRetryTimer.stop()
       resetSpectrum()
       return
     }
 
     if (cavaProc.running) {
       if (runningStreamKey === key && runningBridgeMode === platterSpeedMode) return
+      cavaRetryTimer.stop()
+      cavaRetryCount = 0
       cavaRestartPending = true
       cavaProc.running = false
     } else {
@@ -541,8 +549,14 @@ BarWidget {
   }
 
   onIsPlayingChanged: syncCavaBridge()
-  onActiveStreamKeyChanged: cavaRestartTimer.restart()
+  onActiveStreamKeyChanged: {
+    cavaRetryTimer.stop()
+    cavaRetryCount = 0
+    cavaRestartTimer.restart()
+  }
   onPlatterSpeedModeChanged: {
+    cavaRetryTimer.stop()
+    cavaRetryCount = 0
     detectedBpm = 0
     cavaRestartTimer.restart()
   }
@@ -550,6 +564,13 @@ BarWidget {
   Timer {
     id: cavaRestartTimer
     interval: 140
+    repeat: false
+    onTriggered: root.syncCavaBridge()
+  }
+
+  Timer {
+    id: cavaRetryTimer
+    interval: 1200
     repeat: false
     onTriggered: root.syncCavaBridge()
   }
@@ -574,6 +595,7 @@ BarWidget {
     stdout: SplitParser {
       onRead: function(line) {
         if (!root.isPlaying) return
+        if (root.cavaRetryCount !== 0) root.cavaRetryCount = 0
         var parts = String(line || "").split(";")
         var out = []
         var sum = 0
@@ -601,7 +623,15 @@ BarWidget {
       root.runningBridgeMode = ""
       if (root.cavaRestartPending) {
         root.cavaRestartPending = false
+        root.cavaRetryCount = 0
         Qt.callLater(root.syncCavaBridge)
+      } else if (root.isPlaying && root.activeStreamKey !== "") {
+        root.resetSpectrum()
+        if (root.cavaRetryCount < root.cavaMaxRetries) {
+          root.cavaRetryCount += 1
+          cavaRetryTimer.interval = 1200 * root.cavaRetryCount
+          cavaRetryTimer.restart()
+        }
       }
     }
   }

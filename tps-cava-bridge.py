@@ -30,6 +30,15 @@ def set_pdeathsig():
         pass
 
 
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write to fifo")
+        view = view[written:]
+
+
 def pw_dump():
     try:
         out = subprocess.check_output(
@@ -113,6 +122,7 @@ class BpmEstimator:
         self.prev_energy = 0.0
         self.lp = 0.0
         self.frame_count = 0
+        self.silent_ticks = 0
         self.last_emitted = -1.0
 
     def reset(self):
@@ -123,6 +133,7 @@ class BpmEstimator:
             self.prev_energy = 0.0
             self.lp = 0.0
             self.frame_count = 0
+            self.silent_ticks = 0
             self._emit(0.0)
 
     def _emit(self, bpm):
@@ -168,8 +179,17 @@ class BpmEstimator:
                 self._estimate_locked()
 
     def _estimate_locked(self):
-        if len(self.energies) < 20 or (sum(self.energies) / len(self.energies)) < 0.008:
+        if len(self.energies) < 20:
             return
+        if (sum(self.energies) / len(self.energies)) < 0.008:
+            self.silent_ticks += 1
+            if self.silent_ticks >= 8 and self.last_emitted > 0.0:
+                self.onsets.clear()
+                self.history.clear()
+                self._emit(0.0)
+            return
+        self.silent_ticks = 0
+
         n = len(self.onsets)
         if n < 172:  # ~4s lock-in window
             return
@@ -351,7 +371,7 @@ def main():
                         chunk = pw_proc.stdout.read(CHUNK_BYTES)
                         if not chunk:
                             break
-                        os.write(fifo_wfd, chunk)
+                        write_all(fifo_wfd, chunk)
                         estimator.feed(chunk)
                 except (BrokenPipeError, OSError):
                     pass
@@ -384,10 +404,19 @@ def main():
         keeper_fd = None
 
         if not linked:
-            return
+            sys.stderr.write("[tps-cava-bridge] failed to link PipeWire streams\n")
+            sys.stderr.flush()
+            sys.exit(1)
 
         while pw_proc.poll() is None and cava_proc.poll() is None:
             time.sleep(0.25)
+
+        if not stop_event.is_set():
+            sys.exit(1)
+    except FileNotFoundError as exc:
+        sys.stderr.write(f"[tps-cava-bridge] missing dependency: {exc}\n")
+        sys.stderr.flush()
+        sys.exit(1)
     finally:
         cleanup()
 

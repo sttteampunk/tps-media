@@ -78,6 +78,14 @@ PLAYER_IFACE_INFO = NODE_INFO.interfaces[1]
 WRITE_LOCK = threading.Lock()
 
 
+def log_err(msg):
+    try:
+        sys.stderr.write(f"[tps-zen-host] {msg}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def set_pdeathsig():
     try:
         ctypes.CDLL("libc.so.6").prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
@@ -101,7 +109,8 @@ class TabMprisPlayer:
     def __init__(self, bus_address, tab_id, initial_state):
         self.tab_id = int(tab_id)
         self.bus_name = f"org.mpris.MediaPlayer2.tps_zen.tab_{self.tab_id}"
-        self.track_path = f"/org/mpris/MediaPlayer2/tps_zen/tab_{self.tab_id}"
+        self.track_seq = 1
+        self.track_path = f"/dev/sttteampunk/tps_zen/tab_{self.tab_id}/track_{self.track_seq}"
 
         self.identity = "Zen"
         self.playback_status = "Paused"
@@ -247,6 +256,7 @@ class TabMprisPlayer:
         new_art = str(data.get("artUrl") or "").strip()
         new_len = max(0.0, float(data.get("duration") or 0.0))
 
+        track_changed = emit and (new_title != self.title or new_artist != self.artist)
         meta_dirty = (
             new_title != self.title
             or new_artist != self.artist
@@ -255,6 +265,9 @@ class TabMprisPlayer:
             or abs(new_len - self.length_sec) > 0.5
         )
         if meta_dirty:
+            if track_changed:
+                self.track_seq += 1
+                self.track_path = f"/dev/sttteampunk/tps_zen/tab_{self.tab_id}/track_{self.track_seq}"
             self.title = new_title
             self.artist = new_artist
             self.album = new_album
@@ -388,7 +401,9 @@ class TabMprisPlayer:
                     self._emit_seeked(int(target * 1_000_000))
                     send_native_message({"cmd": "setPosition", "tabId": self.tab_id, "position": target})
                 elif method == "SetPosition":
-                    (_track_id, pos_us) = parameters.unpack()
+                    (track_id, pos_us) = parameters.unpack()
+                    if str(track_id) != self.track_path:
+                        return
                     target = float(pos_us) / 1_000_000.0
                     if self.length_sec > 0.0:
                         target = min(target, self.length_sec)
@@ -432,8 +447,8 @@ class BridgeHost:
             if player is None:
                 try:
                     self.players[tid] = TabMprisPlayer(self.bus_address, tid, msg)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_err(f"failed to register tab {tid}: {exc}")
             else:
                 player.update(msg)
         elif mtype == "remove" and tab_id is not None:
@@ -469,7 +484,8 @@ class BridgeHost:
                 break
             try:
                 msg = json.loads(body.decode("utf-8"))
-            except Exception:
+            except Exception as exc:
+                log_err(f"invalid native message JSON: {exc}")
                 continue
             GLib.idle_add(self.handle_message, msg)
         GLib.idle_add(self.shutdown)

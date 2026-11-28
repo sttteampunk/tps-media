@@ -120,7 +120,7 @@ By default, Zen Browser exposes only a single MPRIS player. The optional bridge 
 ~/.config/omarchy/plugins/sttteampunk.tps-media/zen-bridge/install-host.sh
 ```
 
-2. Download the Mozilla-signed extension from the [latest release](https://github.com/sttteampunk/tps-media/releases/latest) ([`997e80c43bf1465c95ea-1.0.0.xpi`](https://github.com/sttteampunk/tps-media/releases/download/v1.0.0/997e80c43bf1465c95ea-1.0.0.xpi)) and drag-and-drop it into Zen's `about:addons` page.
+2. Download the Mozilla-signed extension from the [latest release](https://github.com/sttteampunk/tps-media/releases/latest) ([`997e80c43bf1465c95ea-1.0.0.xpi`](https://github.com/sttteampunk/tps-media/releases/latest/download/997e80c43bf1465c95ea-1.0.0.xpi)) and drag-and-drop it into Zen's `about:addons` page.
 3. Reload any already-open media tabs.
 
 *The complete, unminified source of the signed extension is included in [`zen-bridge/extension/`](zen-bridge/extension/) for inspection.*
