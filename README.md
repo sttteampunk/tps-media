@@ -6,16 +6,20 @@
   <p>A Teenage Engineering TP-7 inspired media deck popup and mirrored Cava bar visualizer plugin for <strong>Omarchy</strong> (Quickshell + Hyprland).</p>
 </div>
 
-<table>
-  <tr>
-    <td align="center"><strong>Dark Theme (Mirror Chrome)</strong></td>
-    <td align="center"><strong>Light Theme (Satin Steel)</strong></td>
-  </tr>
-  <tr>
-    <td><img src="assets/tps_darkmode_example.png" alt="TP-S Media dark mode preview" /></td>
-    <td><img src="assets/tps_lightmode_example.png" alt="TP-S Media light mode preview" /></td>
-  </tr>
-</table>
+<details>
+  <summary align="center">Full Dark & Light Theme Previews</summary>
+  <br />
+  <table>
+    <tr>
+      <td align="center"><strong>Dark Theme (Mirror Chrome)</strong></td>
+      <td align="center"><strong>Light Theme (Satin Steel)</strong></td>
+    </tr>
+    <tr>
+      <td><img src="assets/tps_darkmode_example.png" alt="TP-S Media dark mode preview" /></td>
+      <td><img src="assets/tps_lightmode_example.png" alt="TP-S Media light mode preview" /></td>
+    </tr>
+  </table>
+</details>
 
 ## Features
 
