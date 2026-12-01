@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import atexit
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import ctypes
 import http.client
 import ipaddress
@@ -23,19 +24,38 @@ import gi
 
 gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Gio, GLib
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, Gio, GLib
 
 PR_SET_PDEATHSIG = 1
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 IFACE_ROOT = "org.mpris.MediaPlayer2"
 IFACE_PLAYER = "org.mpris.MediaPlayer2.Player"
 
+MAX_ACTIVE_TABS = 64
+
 ART_MAX_URL_LEN = 2048
 ART_MAX_BYTES = 2 * 1024 * 1024
+ART_MAX_OUTPUT_BYTES = 1 * 1024 * 1024
 ART_TOTAL_TIMEOUT_SEC = 4.0
 ART_MAX_REDIRECTS = 3
 ART_MAX_CACHE_ENTRIES = 32
 ART_CHUNK_SIZE = 16384
+
+ART_WORKERS = 2
+ART_MAX_PENDING_JOBS = 6
+ART_MAX_WAITERS_PER_URL = 8
+ART_DNS_WORKERS = 2
+
+ART_TAB_RATE_CAPACITY = 5.0
+ART_TAB_RATE_REFILL_PER_SEC = 1.0
+ART_GLOBAL_RATE_CAPACITY = 12.0
+ART_GLOBAL_RATE_REFILL_PER_SEC = 3.0
+ART_MAX_RATE_ENTRIES = 128
+
+ART_MAX_DIMENSION = 4096
+ART_MAX_PIXELS = 4096 * 2048  # 8,388,608 pixels (~32 MiB max RGBA)
+ART_OUTPUT_MAX_DIM = 512
 
 ALLOWED_IMAGE_TYPES = frozenset({
     "image/jpeg",
@@ -137,6 +157,14 @@ PLAYER_IFACE_INFO = NODE_INFO.interfaces[1]
 
 WRITE_LOCK = threading.Lock()
 
+_DNS_LOCK = threading.Lock()
+_DNS_IN_FLIGHT = 0
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=ART_DNS_WORKERS, thread_name_prefix="tps-dns")
+
+
+class FetchCancelledError(Exception):
+    pass
+
 
 def log_err(msg):
     try:
@@ -223,7 +251,20 @@ def _validate_and_parse_https_url(raw_url):
     return raw_host, target
 
 
-def _resolve_public_ips(raw_host):
+def _dns_getaddrinfo_task(ascii_host):
+    global _DNS_IN_FLIGHT
+    try:
+        return socket.getaddrinfo(ascii_host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    finally:
+        with _DNS_LOCK:
+            _DNS_IN_FLIGHT = max(0, _DNS_IN_FLIGHT - 1)
+
+
+def _resolve_public_ips(raw_host, deadline=None):
+    global _DNS_IN_FLIGHT
+    if deadline is not None and (deadline - time.monotonic()) <= 0:
+        raise TimeoutError("deadline exceeded before DNS resolution")
+
     try:
         ip_literal = ipaddress.ip_address(raw_host)
     except ValueError:
@@ -236,7 +277,23 @@ def _resolve_public_ips(raw_host):
         return raw_host, [(fam, str(ip_literal))]
 
     ascii_host = raw_host.encode("idna").decode("ascii")
-    infos = socket.getaddrinfo(ascii_host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+
+    with _DNS_LOCK:
+        if _DNS_IN_FLIGHT >= ART_DNS_WORKERS:
+            raise TimeoutError("DNS resolver saturated")
+        _DNS_IN_FLIGHT += 1
+        try:
+            fut = _DNS_EXECUTOR.submit(_dns_getaddrinfo_task, ascii_host)
+        except Exception:
+            _DNS_IN_FLIGHT = max(0, _DNS_IN_FLIGHT - 1)
+            raise
+
+    remaining = None if deadline is None else max(0.001, deadline - time.monotonic())
+    try:
+        infos = fut.result(timeout=remaining)
+    except FuturesTimeoutError as exc:
+        raise TimeoutError("DNS resolution timed out") from exc
+
     if not infos:
         raise ValueError("dns returned no addresses")
 
@@ -282,40 +339,304 @@ def _detect_image_ext(data, content_type):
     return None
 
 
+def _parse_avif_dimensions(data):
+    def iter_boxes(buf, start, end):
+        pos = start
+        while pos + 8 <= end:
+            size = struct.unpack(">I", buf[pos : pos + 4])[0]
+            btype = buf[pos + 4 : pos + 8]
+            hdr = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = struct.unpack(">Q", buf[pos + 8 : pos + 16])[0]
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                break
+            yield btype, pos + hdr, pos + size
+            pos += size
+
+    found = []
+    for btype, bstart, bend in iter_boxes(data, 0, len(data)):
+        if btype != b"meta" or bstart + 4 > bend:
+            continue
+        for mtype, mstart, mend in iter_boxes(data, bstart + 4, bend):
+            if mtype != b"iprp":
+                continue
+            for ptype, pstart, pend in iter_boxes(data, mstart, mend):
+                if ptype != b"ipco":
+                    continue
+                for ctype, cstart, cend in iter_boxes(data, pstart, pend):
+                    if ctype == b"ispe" and cstart + 12 <= cend:
+                        w, h = struct.unpack(">II", data[cstart + 4 : cstart + 12])
+                        found.append((w, h))
+    if not found:
+        return None
+    for w, h in found:
+        if w <= 0 or h <= 0 or w > ART_MAX_DIMENSION or h > ART_MAX_DIMENSION or (w * h) > ART_MAX_PIXELS:
+            return (w, h)
+    return max(found, key=lambda pair: pair[0] * pair[1])
+
+
+def _parse_image_dimensions(data, ext):
+    if ext == ".png":
+        if len(data) < 24:
+            return None
+        chunk_len = struct.unpack(">I", data[8:12])[0]
+        if data[12:16] != b"IHDR" or chunk_len < 13:
+            return None
+        return struct.unpack(">II", data[16:24])
+
+    if ext == ".gif":
+        if len(data) < 10:
+            return None
+        return struct.unpack("<HH", data[6:10])
+
+    if ext == ".jpg":
+        pos = 2
+        n = len(data)
+        sof_markers = frozenset({
+            0xC0, 0xC1, 0xC2, 0xC3,
+            0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB,
+            0xCD, 0xCE, 0xCF,
+        })
+        found = None
+        while pos < n:
+            while pos < n and data[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = data[pos]
+            pos += 1
+            if marker == 0xD9:  # EOI
+                break
+            if marker == 0x01 or (0xD0 <= marker <= 0xD8):
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                break
+            if marker in sof_markers:
+                if seg_len < 7:
+                    return None
+                h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                if w <= 0 or h <= 0 or w > ART_MAX_DIMENSION or h > ART_MAX_DIMENSION or (w * h) > ART_MAX_PIXELS:
+                    return (w, h)
+                found = (w, h)
+            pos += seg_len
+        return found
+
+    if ext == ".webp":
+        if len(data) < 30:
+            return None
+        fourcc = data[12:16]
+        chunk_size = struct.unpack("<I", data[16:20])[0]
+        if 20 + chunk_size > len(data):
+            return None
+        payload = data[20 : 20 + chunk_size]
+        if fourcc == b"VP8 " and len(payload) >= 10:
+            if (payload[0] & 1) != 0 or payload[3:6] != b"\x9d\x01\x2a":
+                return None
+            w = struct.unpack("<H", payload[6:8])[0] & 0x3FFF
+            h = struct.unpack("<H", payload[8:10])[0] & 0x3FFF
+            return (w, h)
+        if fourcc == b"VP8L" and len(payload) >= 5 and payload[0] == 0x2F:
+            bits = struct.unpack("<I", payload[1:5])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h)
+        if fourcc == b"VP8X" and len(payload) >= 10:
+            w = 1 + int.from_bytes(payload[4:7], "little")
+            h = 1 + int.from_bytes(payload[7:10], "little")
+            return (w, h)
+        return None
+
+    if ext == ".avif":
+        return _parse_avif_dimensions(data)
+
+    return None
+
+
+def _validate_image_dimensions(data, ext):
+    dims = _parse_image_dimensions(data, ext)
+    if dims is None:
+        raise ValueError("unable to parse image dimensions")
+    width, height = dims
+    if (
+        width <= 0
+        or height <= 0
+        or width > ART_MAX_DIMENSION
+        or height > ART_MAX_DIMENSION
+        or (width * height) > ART_MAX_PIXELS
+    ):
+        raise ValueError(f"image dimensions exceed bounds: {width}x{height}")
+    return width, height
+
+
+def _transcode_to_bounded_png(data):
+    dim_rejected = False
+    target_size = None
+
+    def on_size_prepared(loader, width, height):
+        nonlocal dim_rejected, target_size
+        if (
+            width <= 0
+            or height <= 0
+            or width > ART_MAX_DIMENSION
+            or height > ART_MAX_DIMENSION
+            or (width * height) > ART_MAX_PIXELS
+        ):
+            dim_rejected = True
+            return
+        if width > ART_OUTPUT_MAX_DIM or height > ART_OUTPUT_MAX_DIM:
+            if width >= height:
+                out_w = ART_OUTPUT_MAX_DIM
+                out_h = max(1, round(height * (ART_OUTPUT_MAX_DIM / width)))
+            else:
+                out_h = ART_OUTPUT_MAX_DIM
+                out_w = max(1, round(width * (ART_OUTPUT_MAX_DIM / height)))
+        else:
+            out_w, out_h = width, height
+        target_size = (out_w, out_h)
+        loader.set_size(out_w, out_h)
+
+    loader = GdkPixbuf.PixbufLoader()
+    loader.connect("size-prepared", on_size_prepared)
+    try:
+        offset = 0
+        while offset < len(data):
+            chunk = data[offset : offset + ART_CHUNK_SIZE]
+            offset += len(chunk)
+            loader.write(chunk)
+            if dim_rejected:
+                raise ValueError("decoded image dimensions exceed limits")
+        loader.close()
+    except Exception:
+        try:
+            loader.close()
+        except Exception:
+            pass
+        raise
+
+    if dim_rejected or target_size is None:
+        raise ValueError("decoded image dimensions invalid or rejected")
+
+    pixbuf = loader.get_pixbuf()
+    if pixbuf is None:
+        raise ValueError("pixbuf decode returned None")
+
+    out_w = pixbuf.get_width()
+    out_h = pixbuf.get_height()
+    if (
+        out_w <= 0
+        or out_h <= 0
+        or out_w > ART_OUTPUT_MAX_DIM
+        or out_h > ART_OUTPUT_MAX_DIM
+        or (out_w * out_h) > (ART_OUTPUT_MAX_DIM * ART_OUTPUT_MAX_DIM)
+    ):
+        raise ValueError(f"output pixbuf dimensions out of bounds: {out_w}x{out_h}")
+
+    ok, png_bytes = pixbuf.save_to_bufferv("png", ["compression"], ["6"])
+    if not ok or not png_bytes or len(png_bytes) > ART_MAX_OUTPUT_BYTES:
+        raise ValueError("failed to re-encode bounded PNG")
+    return bytes(png_bytes), ".png"
+
+
+class _FetchJob:
+    def __init__(self, raw_url):
+        self.raw_url = raw_url
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.subscribers = {}  # tab_id -> callback
+        self.active_sock = None
+        self.running = False
+
+    def is_cancelled(self):
+        return self.cancelled.is_set()
+
+    def set_active_socket(self, sock):
+        with self.lock:
+            self.active_sock = sock
+            should_close = self.cancelled.is_set() and sock is not None
+        if should_close:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled.set()
+            self.subscribers.clear()
+            sock = self.active_sock
+            self.active_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPS connection pinned directly to a pre-validated IP to prevent DNS rebinding."""
 
-    def __init__(self, pinned_ip, family, server_hostname, timeout, context):
+    def __init__(self, pinned_ip, family, server_hostname, timeout, context, job=None):
         super().__init__(host=server_hostname, port=443, timeout=timeout, context=context)
         self._pinned_ip = pinned_ip
         self._family = family
         self._server_hostname = server_hostname
+        self._job = job
 
     def connect(self):
+        if self._job is not None and self._job.is_cancelled():
+            raise FetchCancelledError("fetch cancelled before connect")
         sock = socket.socket(self._family, socket.SOCK_STREAM)
+        if self._job is not None:
+            self._job.set_active_socket(sock)
         try:
             sock.settimeout(self.timeout)
             if self._family == socket.AF_INET6:
                 sock.connect((self._pinned_ip, 443, 0, 0))
             else:
                 sock.connect((self._pinned_ip, 443))
-            self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+            if self._job is not None and self._job.is_cancelled():
+                raise FetchCancelledError("fetch cancelled during connect")
+            wrapped = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+            self.sock = wrapped
+            if self._job is not None:
+                self._job.set_active_socket(wrapped)
         except Exception:
+            if self._job is not None:
+                self._job.set_active_socket(None)
             try:
                 sock.close()
             except Exception:
                 pass
             raise
 
+    def close(self):
+        if self._job is not None:
+            self._job.set_active_socket(None)
+        super().close()
+
 
 class SafeArtworkCache:
     def __init__(self):
         self._lock = threading.Lock()
+        self._work_cond = threading.Condition(self._lock)
         self._closed = False
-        self._cache = {}      # raw_url -> (filename, file_uri)
-        self._in_flight = {}  # raw_url -> list[callable]
+        self._cache = {}          # raw_url -> (filename, file_uri)
+        self._in_flight = {}      # raw_url -> _FetchJob (strictly bounded <= ART_WORKERS + ART_MAX_PENDING_JOBS)
+        self._tab_jobs = {}       # tab_id -> _FetchJob (at most 1 active/queued job per tab)
+        self._pending_queue = deque(maxlen=ART_MAX_PENDING_JOBS)
+        self._global_tokens = ART_GLOBAL_RATE_CAPACITY
+        self._global_rate_ts = time.monotonic()
+        self._tab_rates = {}      # tab_id -> [tokens, last_ts]
         self._ssl_ctx = ssl.create_default_context()
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tps-art")
 
         base_dir = os.environ.get("XDG_RUNTIME_DIR")
         if not base_dir or not os.path.isdir(base_dir) or not os.access(base_dir, os.W_OK | os.X_OK):
@@ -326,67 +647,205 @@ class SafeArtworkCache:
         self._dir_fd = os.open(self._cache_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         atexit.register(self.cleanup)
 
+        self._workers = []
+        for idx in range(ART_WORKERS):
+            t = threading.Thread(
+                target=self._worker_loop,
+                name=f"tps-art-{idx}",
+                daemon=True,
+            )
+            t.start()
+            self._workers.append(t)
+
+    def _consume_rate_tokens(self, tab_id):
+        now = time.monotonic()
+
+        g_elapsed = max(0.0, now - self._global_rate_ts)
+        self._global_tokens = min(
+            ART_GLOBAL_RATE_CAPACITY,
+            self._global_tokens + g_elapsed * ART_GLOBAL_RATE_REFILL_PER_SEC,
+        )
+        self._global_rate_ts = now
+        if self._global_tokens < 1.0:
+            return False
+
+        state = self._tab_rates.pop(tab_id, None)
+        if state is None:
+            tokens = ART_TAB_RATE_CAPACITY
+        else:
+            t_elapsed = max(0.0, now - state[1])
+            tokens = min(
+                ART_TAB_RATE_CAPACITY,
+                state[0] + t_elapsed * ART_TAB_RATE_REFILL_PER_SEC,
+            )
+
+        if tokens < 1.0:
+            self._tab_rates[tab_id] = [tokens, now]
+            return False
+
+        self._global_tokens -= 1.0
+        self._tab_rates[tab_id] = [tokens - 1.0, now]
+        while len(self._tab_rates) > ART_MAX_RATE_ENTRIES:
+            oldest_tab = next(iter(self._tab_rates))
+            del self._tab_rates[oldest_tab]
+        return True
+
+    def _cancel_tab_locked(self, tab_id, drop_rate=False):
+        if drop_rate:
+            self._tab_rates.pop(tab_id, None)
+        old_job = self._tab_jobs.pop(tab_id, None)
+        if old_job is None:
+            return
+        with old_job.lock:
+            old_job.subscribers.pop(tab_id, None)
+            no_subs = len(old_job.subscribers) == 0
+        if no_subs:
+            old_job.cancel()
+            if not old_job.running:
+                try:
+                    self._pending_queue.remove(old_job)
+                except ValueError:
+                    pass
+                if self._in_flight.get(old_job.raw_url) is old_job:
+                    del self._in_flight[old_job.raw_url]
+
+    def cancel_tab(self, tab_id, drop_rate=True):
+        with self._work_cond:
+            self._cancel_tab_locked(int(tab_id), drop_rate=drop_rate)
+
+    def cancel_all(self):
+        with self._work_cond:
+            for tid in list(self._tab_jobs.keys()):
+                self._cancel_tab_locked(tid, drop_rate=True)
+            for job in list(self._pending_queue):
+                job.cancel()
+            self._pending_queue.clear()
+            for job in list(self._in_flight.values()):
+                job.cancel()
+            self._in_flight.clear()
+
     def get_cached(self, raw_url):
         with self._lock:
             entry = self._cache.get(raw_url)
             if entry is None:
                 return None
-            # Refresh LRU order
             del self._cache[raw_url]
             self._cache[raw_url] = entry
             return entry[1]
 
-    def fetch_async(self, raw_url, callback):
-        with self._lock:
+    def fetch_async(self, tab_id, raw_url, callback):
+        tid = int(tab_id)
+        with self._work_cond:
             if self._closed:
                 return
+
+            existing_for_tab = self._tab_jobs.get(tid)
+            if existing_for_tab is not None and existing_for_tab.raw_url == raw_url and not existing_for_tab.is_cancelled():
+                with existing_for_tab.lock:
+                    existing_for_tab.subscribers[tid] = callback
+                return
+
+            # Supersede any prior queued/running job for this tab.
+            self._cancel_tab_locked(tid, drop_rate=False)
+
             cached = self._cache.get(raw_url)
             if cached is not None:
                 uri = cached[1]
                 GLib.idle_add(callback, uri)
                 return
-            waiters = self._in_flight.get(raw_url)
-            if waiters is not None:
-                waiters.append(callback)
+
+            existing_job = self._in_flight.get(raw_url)
+            if existing_job is not None and not existing_job.is_cancelled():
+                with existing_job.lock:
+                    if len(existing_job.subscribers) >= ART_MAX_WAITERS_PER_URL:
+                        return
+                    existing_job.subscribers[tid] = callback
+                self._tab_jobs[tid] = existing_job
                 return
-            self._in_flight[raw_url] = [callback]
 
-        self._executor.submit(self._worker_fetch, raw_url)
+            if len(self._pending_queue) >= ART_MAX_PENDING_JOBS:
+                return
 
-    def _worker_fetch(self, raw_url):
+            if not self._consume_rate_tokens(tid):
+                return
+
+            job = _FetchJob(raw_url)
+            job.subscribers[tid] = callback
+            self._tab_jobs[tid] = job
+            self._in_flight[raw_url] = job
+            self._pending_queue.append(job)
+            self._work_cond.notify(1)
+
+    def _worker_loop(self):
+        while True:
+            with self._work_cond:
+                while not self._closed and not self._pending_queue:
+                    self._work_cond.wait()
+                if self._closed:
+                    return
+                job = self._pending_queue.popleft()
+                if job.is_cancelled():
+                    if self._in_flight.get(job.raw_url) is job:
+                        del self._in_flight[job.raw_url]
+                    continue
+                job.running = True
+
+            self._run_job(job)
+
+    def _run_job(self, job):
         file_uri = ""
         try:
-            fetched = self._fetch_image_bytes(raw_url)
-            if fetched is not None:
-                data, ext = fetched
-                file_uri = self._store_file(raw_url, data, ext)
+            if not job.is_cancelled():
+                fetched = self._fetch_image_bytes(job.raw_url, job=job)
+                if fetched is not None and not job.is_cancelled():
+                    data, ext = fetched
+                    _validate_image_dimensions(data, ext)
+                    png_data, png_ext = _transcode_to_bounded_png(data)
+                    if not job.is_cancelled():
+                        file_uri = self._store_file(job.raw_url, png_data, png_ext)
+        except FetchCancelledError:
+            pass
         except Exception as exc:
-            log_err(f"blocked/failed artwork fetch: {exc}")
+            if not job.is_cancelled():
+                log_err(f"blocked/failed artwork fetch: {exc}")
 
-        with self._lock:
-            waiters = self._in_flight.pop(raw_url, [])
+        with self._work_cond:
+            job.running = False
+            if self._in_flight.get(job.raw_url) is job:
+                del self._in_flight[job.raw_url]
+            with job.lock:
+                subs = list(job.subscribers.items())
+                job.subscribers.clear()
+            for tid, _cb in subs:
+                if self._tab_jobs.get(tid) is job:
+                    del self._tab_jobs[tid]
             closed = self._closed
+            cancelled = job.is_cancelled()
 
-        if not closed:
-            for cb in waiters:
+        if not closed and not cancelled:
+            for _tid, cb in subs:
                 GLib.idle_add(cb, file_uri)
 
-    def _fetch_image_bytes(self, initial_url):
+    def _fetch_image_bytes(self, initial_url, job=None):
         deadline = time.monotonic() + ART_TOTAL_TIMEOUT_SEC
         current_url = initial_url
 
         for _hop in range(ART_MAX_REDIRECTS + 1):
+            if job is not None and job.is_cancelled():
+                raise FetchCancelledError("fetch cancelled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("artwork fetch timed out")
 
             raw_host, target = _validate_and_parse_https_url(current_url)
-            ascii_host, addresses = _resolve_public_ips(raw_host)
+            ascii_host, addresses = _resolve_public_ips(raw_host, deadline=deadline)
 
             last_exc = None
             conn = None
             resp = None
             for family, pinned_ip in addresses:
+                if job is not None and job.is_cancelled():
+                    raise FetchCancelledError("fetch cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("artwork fetch timed out")
@@ -396,6 +855,7 @@ class SafeArtworkCache:
                     server_hostname=ascii_host,
                     timeout=remaining,
                     context=self._ssl_ctx,
+                    job=job,
                 )
                 try:
                     candidate.request(
@@ -404,7 +864,7 @@ class SafeArtworkCache:
                         headers={
                             "Host": ascii_host,
                             "User-Agent": "tps-media-art/1.0",
-                            "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif",
+                            "Accept": "image/webp,image/png,image/jpeg,image/gif;q=0.9",
                             "Accept-Encoding": "identity",
                             "Connection": "close",
                         },
@@ -412,6 +872,12 @@ class SafeArtworkCache:
                     resp = candidate.getresponse()
                     conn = candidate
                     break
+                except FetchCancelledError:
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                    raise
                 except Exception as exc:
                     last_exc = exc
                     try:
@@ -420,6 +886,8 @@ class SafeArtworkCache:
                         pass
 
             if conn is None or resp is None:
+                if job is not None and job.is_cancelled():
+                    raise FetchCancelledError("fetch cancelled")
                 raise last_exc or OSError("could not connect to artwork host")
 
             try:
@@ -452,6 +920,8 @@ class SafeArtworkCache:
 
                 buf = bytearray()
                 while True:
+                    if job is not None and job.is_cancelled():
+                        raise FetchCancelledError("fetch cancelled during body read")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("artwork body read timed out")
@@ -517,20 +987,24 @@ class SafeArtworkCache:
             return file_uri
 
     def cleanup(self):
-        with self._lock:
+        with self._work_cond:
             if self._closed:
                 return
             self._closed = True
+            for job in list(self._pending_queue):
+                job.cancel()
+            self._pending_queue.clear()
+            for job in list(self._in_flight.values()):
+                job.cancel()
             self._in_flight.clear()
+            self._tab_jobs.clear()
+            self._tab_rates.clear()
             self._cache.clear()
             dir_fd = self._dir_fd
             self._dir_fd = None
             cache_dir = self._cache_dir
+            self._work_cond.notify_all()
 
-        try:
-            self._executor.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
         if dir_fd is not None:
             try:
                 os.close(dir_fd)
@@ -713,12 +1187,14 @@ class TabMprisPlayer:
             self.art_generation += 1
             gen = self.art_generation
             if not new_raw_art:
+                self.art_cache.cancel_tab(self.tab_id, drop_rate=False)
                 if self.art_url:
                     self.art_url = ""
                     art_changed = True
             else:
                 cached_uri = self.art_cache.get_cached(new_raw_art)
                 if cached_uri is not None:
+                    self.art_cache.cancel_tab(self.tab_id, drop_rate=False)
                     if cached_uri != self.art_url:
                         self.art_url = cached_uri
                         art_changed = True
@@ -727,6 +1203,7 @@ class TabMprisPlayer:
                         self.art_url = ""
                         art_changed = True
                     self.art_cache.fetch_async(
+                        self.tab_id,
                         new_raw_art,
                         lambda uri, g=gen: self._on_art_ready(g, uri),
                     )
@@ -891,6 +1368,7 @@ class TabMprisPlayer:
 
     def close(self):
         self._closed = True
+        self.art_cache.cancel_tab(self.tab_id, drop_rate=True)
         try:
             Gio.bus_unown_name(self.owner_id)
         except Exception:
@@ -921,6 +1399,8 @@ class BridgeHost:
             tid = int(tab_id)
             player = self.players.get(tid)
             if player is None:
+                if len(self.players) >= MAX_ACTIVE_TABS:
+                    return False
                 try:
                     self.players[tid] = TabMprisPlayer(
                         self.bus_address, tid, msg, self.art_cache
@@ -934,10 +1414,13 @@ class BridgeHost:
             player = self.players.pop(tid, None)
             if player is not None:
                 player.close()
+            else:
+                self.art_cache.cancel_tab(tid, drop_rate=True)
         elif mtype == "reset":
             for player in list(self.players.values()):
                 player.close()
             self.players.clear()
+            self.art_cache.cancel_all()
         return False
 
     def shutdown(self):
