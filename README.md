@@ -54,7 +54,7 @@ sudo pacman -S cava pipewire python python-gobject
 1. Install and enable the plugin with Omarchy:
 
 ```bash
-omarchy plugin add [https://github.com/sttteampunk/tps-media.git](https://github.com/sttteampunk/tps-media.git) --enable
+omarchy plugin add https://github.com/sttteampunk/tps-media.git --enable
 ```
 
 2. Add `"sttteampunk.tps-media"` to your bar widget list in `~/.config/omarchy/shell.json`, then restart the shell:
@@ -121,19 +121,21 @@ All options are optional and go directly inside the widget's object entry in `~/
 
 By default, Zen Browser exposes only a single MPRIS player. The optional bridge inside `zen-bridge/` exposes every media tab independently and suppresses the duplicate native Zen player automatically.
 
-1. Register the native messaging host (writes `~/.mozilla/native-messaging-hosts/sttteampunk.tps_zen.json`, no `sudo` required):
+The Mozilla-signed extension (`zen-bridge/tps-zen-bridge-1.0.0.xpi`) is committed directly in this repository alongside its unminified source in [`zen-bridge/extension/`](zen-bridge/extension/).
+
+1. Verify the extension digest/source parity and register the native messaging host (writes `~/.mozilla/native-messaging-hosts/sttteampunk.tps_zen.json`, no `sudo` required):
 
 ```bash
 ~/.config/omarchy/plugins/sttteampunk.tps-media/zen-bridge/install-host.sh
 ```
 
-2. Download the Mozilla-signed extension from the [latest release](https://github.com/sttteampunk/tps-media/releases/latest) ([`997e80c43bf1465c95ea-1.0.0.xpi`](https://github.com/sttteampunk/tps-media/releases/latest/download/997e80c43bf1465c95ea-1.0.0.xpi)) and drag-and-drop it into Zen's `about:addons` page.
+*(This automatically runs `zen-bridge/verify-xpi.py`, which checks the pinned SHA-256 `788d826296fc4125a3a4e666f07667071a73b9063ba908eacff3d74404cdfa9d`, verifies byte-for-byte parity between the signed `.xpi` and `zen-bridge/extension/`, and validates `META-INF/manifest.mf` digests. You can also run `verify-xpi.py` independently at any time.)*
+
+2. Drag-and-drop the verified local file `~/.config/omarchy/plugins/sttteampunk.tps-media/zen-bridge/tps-zen-bridge-1.0.0.xpi` into Zen's `about:addons` page.
 3. Reload any already-open media tabs.
 
-*The complete, unminified source of the signed extension is included in [`zen-bridge/extension/`](zen-bridge/extension/) for inspection.*
-
 ### Permissions & Privacy
-The Zen extension requests `nativeMessaging`, `tabs`, and `<all_urls>` solely to read `<audio>`/`<video>` playback state and `MediaSession` metadata on active tabs and forward them locally over stdio to `tps-zen-host.py` (which publishes them on your session D-Bus). Nothing is persisted to disk or sent over the network.
+The Zen extension requests `nativeMessaging`, `tabs`, and `<all_urls>` solely to read `<audio>`/`<video>` playback state and `MediaSession` metadata on active tabs and forward them locally over stdio to `tps-zen-host.py` (which publishes them on your session D-Bus). Webpage artwork URLs are never passed directly to QML `Image.source`; instead, `tps-zen-host.py` fetches verified raster artwork over HTTPS (port 443 only, with post-DNS and per-redirect private/loopback/link-local IP blocking, IP-pinned TLS sockets, a 4s timeout, and a 2 MiB size cap) into a private `0700` temporary cache directory that is deleted automatically on exit.
 
 ## Removal
 

@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import http.client
+import ipaddress
 import json
+import os
+import pathlib
+import secrets
+import shutil
 import signal
+import socket
+import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 
 import gi
 
@@ -17,6 +29,54 @@ PR_SET_PDEATHSIG = 1
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 IFACE_ROOT = "org.mpris.MediaPlayer2"
 IFACE_PLAYER = "org.mpris.MediaPlayer2.Player"
+
+ART_MAX_URL_LEN = 2048
+ART_MAX_BYTES = 2 * 1024 * 1024
+ART_TOTAL_TIMEOUT_SEC = 4.0
+ART_MAX_REDIRECTS = 3
+ART_MAX_CACHE_ENTRIES = 32
+ART_CHUNK_SIZE = 16384
+
+ALLOWED_IMAGE_TYPES = frozenset({
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+})
+
+BLOCKED_V4_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),      # CGNAT
+    ipaddress.ip_network("127.0.0.0/8"),        # Loopback
+    ipaddress.ip_network("169.254.0.0/16"),     # Link-local / metadata
+    ipaddress.ip_network("172.16.0.0/12"),      # Private
+    ipaddress.ip_network("192.0.0.0/24"),       # IETF protocol assignments
+    ipaddress.ip_network("192.0.2.0/24"),       # TEST-NET-1
+    ipaddress.ip_network("192.168.0.0/16"),     # Private
+    ipaddress.ip_network("198.18.0.0/15"),      # Benchmarking
+    ipaddress.ip_network("198.51.100.0/24"),    # TEST-NET-2
+    ipaddress.ip_network("203.0.113.0/24"),     # TEST-NET-3
+    ipaddress.ip_network("224.0.0.0/4"),        # Multicast
+    ipaddress.ip_network("240.0.0.0/4"),        # Reserved / broadcast
+)
+
+BLOCKED_V6_NETS = (
+    ipaddress.ip_network("::/128"),             # Unspecified
+    ipaddress.ip_network("::1/128"),            # Loopback
+    ipaddress.ip_network("::ffff:0:0/96"),      # IPv4-mapped
+    ipaddress.ip_network("64:ff9b::/96"),       # NAT64
+    ipaddress.ip_network("64:ff9b:1::/48"),     # Local-use NAT64
+    ipaddress.ip_network("100::/64"),           # Discard-only
+    ipaddress.ip_network("2001::/32"),          # Teredo
+    ipaddress.ip_network("2001:db8::/32"),      # Documentation
+    ipaddress.ip_network("2002::/16"),          # 6to4
+    ipaddress.ip_network("fc00::/7"),           # Unique local
+    ipaddress.ip_network("fe80::/10"),          # Link-local
+    ipaddress.ip_network("ff00::/8"),           # Multicast
+)
 
 # Shuffle is intentionally omitted so Quickshell marks shuffleSupported=false
 # on browser tabs while keeping LoopStatus (Repeat) active.
@@ -105,12 +165,390 @@ def send_native_message(payload):
             pass
 
 
+def _is_public_ip(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None or ip_obj.sixtofour is not None or ip_obj.teredo is not None:
+            return False
+        if any(ip_obj in net for net in BLOCKED_V6_NETS):
+            return False
+    else:
+        if any(ip_obj in net for net in BLOCKED_V4_NETS):
+            return False
+    return (
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def _validate_and_parse_https_url(raw_url):
+    if not isinstance(raw_url, str):
+        raise ValueError("non-string url")
+    url = raw_url.strip()
+    if not url or len(url) > ART_MAX_URL_LEN:
+        raise ValueError("empty or overly long url")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("control or whitespace char in url")
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("non-https scheme")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("userinfo disallowed")
+    if parsed.port not in (None, 443):
+        raise ValueError("non-443 port disallowed")
+
+    raw_host = (parsed.hostname or "").strip()
+    if not raw_host or "%" in raw_host:
+        raise ValueError("invalid host")
+
+    host_norm = raw_host.rstrip(".").lower()
+    if (
+        not host_norm
+        or host_norm == "localhost"
+        or host_norm.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+    ):
+        raise ValueError("blocked local hostname")
+
+    target = parsed.path or "/"
+    if not target.startswith("/"):
+        target = "/" + target
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    return raw_host, target
+
+
+def _resolve_public_ips(raw_host):
+    try:
+        ip_literal = ipaddress.ip_address(raw_host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if not _is_public_ip(ip_literal):
+            raise ValueError(f"blocked ip literal: {ip_literal}")
+        fam = socket.AF_INET6 if isinstance(ip_literal, ipaddress.IPv6Address) else socket.AF_INET
+        return raw_host, [(fam, str(ip_literal))]
+
+    ascii_host = raw_host.encode("idna").decode("ascii")
+    infos = socket.getaddrinfo(ascii_host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError("dns returned no addresses")
+
+    resolved = []
+    seen = set()
+    for family, _socktype, _proto, _canon, sockaddr in infos:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        addr_str = sockaddr[0]
+        if "%" in addr_str:
+            raise ValueError("scoped ipv6 address disallowed")
+        ip_obj = ipaddress.ip_address(addr_str)
+        if not _is_public_ip(ip_obj):
+            raise ValueError(f"resolved to non-public ip: {ip_obj}")
+        key = (family, str(ip_obj))
+        if key not in seen:
+            seen.add(key)
+            resolved.append(key)
+
+    if not resolved:
+        raise ValueError("no usable public addresses")
+    return ascii_host, resolved
+
+
+def _detect_image_ext(data, content_type):
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct not in ALLOWED_IMAGE_TYPES:
+        return None
+    if len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[4:8] == b"ftyp" and any(
+        brand in data[8:32] for brand in (b"avif", b"avis", b"mif1", b"msf1")
+    ):
+        return ".avif"
+    return None
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned directly to a pre-validated IP to prevent DNS rebinding."""
+
+    def __init__(self, pinned_ip, family, server_hostname, timeout, context):
+        super().__init__(host=server_hostname, port=443, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._family = family
+        self._server_hostname = server_hostname
+
+    def connect(self):
+        sock = socket.socket(self._family, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            if self._family == socket.AF_INET6:
+                sock.connect((self._pinned_ip, 443, 0, 0))
+            else:
+                sock.connect((self._pinned_ip, 443))
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+
+class SafeArtworkCache:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = False
+        self._cache = {}      # raw_url -> (filename, file_uri)
+        self._in_flight = {}  # raw_url -> list[callable]
+        self._ssl_ctx = ssl.create_default_context()
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tps-art")
+
+        base_dir = os.environ.get("XDG_RUNTIME_DIR")
+        if not base_dir or not os.path.isdir(base_dir) or not os.access(base_dir, os.W_OK | os.X_OK):
+            base_dir = tempfile.gettempdir()
+
+        self._cache_dir = tempfile.mkdtemp(prefix="tps-zen-art-", dir=base_dir)
+        os.chmod(self._cache_dir, 0o700)
+        self._dir_fd = os.open(self._cache_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        atexit.register(self.cleanup)
+
+    def get_cached(self, raw_url):
+        with self._lock:
+            entry = self._cache.get(raw_url)
+            if entry is None:
+                return None
+            # Refresh LRU order
+            del self._cache[raw_url]
+            self._cache[raw_url] = entry
+            return entry[1]
+
+    def fetch_async(self, raw_url, callback):
+        with self._lock:
+            if self._closed:
+                return
+            cached = self._cache.get(raw_url)
+            if cached is not None:
+                uri = cached[1]
+                GLib.idle_add(callback, uri)
+                return
+            waiters = self._in_flight.get(raw_url)
+            if waiters is not None:
+                waiters.append(callback)
+                return
+            self._in_flight[raw_url] = [callback]
+
+        self._executor.submit(self._worker_fetch, raw_url)
+
+    def _worker_fetch(self, raw_url):
+        file_uri = ""
+        try:
+            fetched = self._fetch_image_bytes(raw_url)
+            if fetched is not None:
+                data, ext = fetched
+                file_uri = self._store_file(raw_url, data, ext)
+        except Exception as exc:
+            log_err(f"blocked/failed artwork fetch: {exc}")
+
+        with self._lock:
+            waiters = self._in_flight.pop(raw_url, [])
+            closed = self._closed
+
+        if not closed:
+            for cb in waiters:
+                GLib.idle_add(cb, file_uri)
+
+    def _fetch_image_bytes(self, initial_url):
+        deadline = time.monotonic() + ART_TOTAL_TIMEOUT_SEC
+        current_url = initial_url
+
+        for _hop in range(ART_MAX_REDIRECTS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("artwork fetch timed out")
+
+            raw_host, target = _validate_and_parse_https_url(current_url)
+            ascii_host, addresses = _resolve_public_ips(raw_host)
+
+            last_exc = None
+            conn = None
+            resp = None
+            for family, pinned_ip in addresses:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("artwork fetch timed out")
+                candidate = PinnedHTTPSConnection(
+                    pinned_ip=pinned_ip,
+                    family=family,
+                    server_hostname=ascii_host,
+                    timeout=remaining,
+                    context=self._ssl_ctx,
+                )
+                try:
+                    candidate.request(
+                        "GET",
+                        target,
+                        headers={
+                            "Host": ascii_host,
+                            "User-Agent": "tps-media-art/1.0",
+                            "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif",
+                            "Accept-Encoding": "identity",
+                            "Connection": "close",
+                        },
+                    )
+                    resp = candidate.getresponse()
+                    conn = candidate
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+
+            if conn is None or resp is None:
+                raise last_exc or OSError("could not connect to artwork host")
+
+            try:
+                status = resp.status
+                if status in (301, 302, 303, 307, 308):
+                    location = resp.getheader("Location")
+                    if not location:
+                        return None
+                    current_url = urllib.parse.urljoin(current_url, location.strip())
+                    continue
+
+                if status != 200:
+                    return None
+
+                content_encoding = (resp.getheader("Content-Encoding") or "").strip().lower()
+                if content_encoding not in ("", "identity"):
+                    return None
+
+                content_type = resp.getheader("Content-Type") or ""
+                if content_type.split(";", 1)[0].strip().lower() not in ALLOWED_IMAGE_TYPES:
+                    return None
+
+                content_length = resp.getheader("Content-Length")
+                if content_length is not None:
+                    try:
+                        if int(content_length) > ART_MAX_BYTES:
+                            return None
+                    except ValueError:
+                        return None
+
+                buf = bytearray()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("artwork body read timed out")
+                    if conn.sock is not None:
+                        conn.sock.settimeout(remaining)
+                    chunk = resp.read(ART_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > ART_MAX_BYTES:
+                        return None
+
+                data = bytes(buf)
+                ext = _detect_image_ext(data, content_type)
+                if ext is None:
+                    return None
+                return data, ext
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        return None
+
+    def _store_file(self, raw_url, data, ext):
+        filename = f"{secrets.token_hex(12)}{ext}"
+        with self._lock:
+            if self._closed or self._dir_fd is None:
+                return ""
+            fd = os.open(
+                filename,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=self._dir_fd,
+            )
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+            except Exception:
+                try:
+                    os.unlink(filename, dir_fd=self._dir_fd)
+                except OSError:
+                    pass
+                raise
+
+            file_uri = pathlib.Path(os.path.join(self._cache_dir, filename)).as_uri()
+            old = self._cache.pop(raw_url, None)
+            if old is not None:
+                try:
+                    os.unlink(old[0], dir_fd=self._dir_fd)
+                except OSError:
+                    pass
+
+            self._cache[raw_url] = (filename, file_uri)
+            while len(self._cache) > ART_MAX_CACHE_ENTRIES:
+                _evicted_url, (evicted_name, _evicted_uri) = next(iter(self._cache.items()))
+                del self._cache[_evicted_url]
+                try:
+                    os.unlink(evicted_name, dir_fd=self._dir_fd)
+                except OSError:
+                    pass
+            return file_uri
+
+    def cleanup(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._in_flight.clear()
+            self._cache.clear()
+            dir_fd = self._dir_fd
+            self._dir_fd = None
+            cache_dir = self._cache_dir
+
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        if cache_dir:
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+
 class TabMprisPlayer:
-    def __init__(self, bus_address, tab_id, initial_state):
+    def __init__(self, bus_address, tab_id, initial_state, art_cache):
         self.tab_id = int(tab_id)
         self.bus_name = f"org.mpris.MediaPlayer2.tps_zen.tab_{self.tab_id}"
         self.track_seq = 1
         self.track_path = f"/dev/sttteampunk/tps_zen/tab_{self.tab_id}/track_{self.track_seq}"
+        self.art_cache = art_cache
+        self._closed = False
+        self.conn = None
 
         self.identity = "Zen"
         self.playback_status = "Paused"
@@ -123,7 +561,9 @@ class TabMprisPlayer:
         self.title = ""
         self.artist = ""
         self.album = ""
+        self.raw_art_url = ""
         self.art_url = ""
+        self.art_generation = 0
         self.can_go_next = False
         self.can_go_previous = False
         self.can_seek = True
@@ -187,7 +627,7 @@ class TabMprisPlayer:
         return meta
 
     def _emit_changed(self, iface, changed):
-        if not changed or self.conn.is_closed():
+        if not changed or self.conn is None or self.conn.is_closed():
             return
         try:
             self.conn.emit_signal(
@@ -201,7 +641,7 @@ class TabMprisPlayer:
             pass
 
     def _emit_seeked(self, pos_us):
-        if self.conn.is_closed():
+        if self.conn is None or self.conn.is_closed():
             return
         try:
             self.conn.emit_signal(
@@ -213,6 +653,17 @@ class TabMprisPlayer:
             )
         except Exception:
             pass
+
+    def _on_art_ready(self, generation, file_uri):
+        if self._closed or generation != self.art_generation:
+            return False
+        if file_uri and file_uri != self.art_url:
+            self.art_url = file_uri
+            self._emit_changed(
+                IFACE_PLAYER,
+                {"Metadata": GLib.Variant("a{sv}", self._build_metadata_dict())},
+            )
+        return False
 
     def _apply_fields(self, data, emit=True):
         root_changed = {}
@@ -253,15 +704,39 @@ class TabMprisPlayer:
         new_title = str(data.get("title") or "").strip()
         new_artist = str(data.get("artist") or "").strip()
         new_album = str(data.get("album") or "").strip()
-        new_art = str(data.get("artUrl") or "").strip()
+        new_raw_art = str(data.get("artUrl") or "").strip()
         new_len = max(0.0, float(data.get("duration") or 0.0))
+
+        art_changed = False
+        if new_raw_art != self.raw_art_url:
+            self.raw_art_url = new_raw_art
+            self.art_generation += 1
+            gen = self.art_generation
+            if not new_raw_art:
+                if self.art_url:
+                    self.art_url = ""
+                    art_changed = True
+            else:
+                cached_uri = self.art_cache.get_cached(new_raw_art)
+                if cached_uri is not None:
+                    if cached_uri != self.art_url:
+                        self.art_url = cached_uri
+                        art_changed = True
+                else:
+                    if self.art_url:
+                        self.art_url = ""
+                        art_changed = True
+                    self.art_cache.fetch_async(
+                        new_raw_art,
+                        lambda uri, g=gen: self._on_art_ready(g, uri),
+                    )
 
         track_changed = emit and (new_title != self.title or new_artist != self.artist)
         meta_dirty = (
             new_title != self.title
             or new_artist != self.artist
             or new_album != self.album
-            or new_art != self.art_url
+            or art_changed
             or abs(new_len - self.length_sec) > 0.5
         )
         if meta_dirty:
@@ -271,7 +746,6 @@ class TabMprisPlayer:
             self.title = new_title
             self.artist = new_artist
             self.album = new_album
-            self.art_url = new_art
             self.length_sec = new_len
             player_changed["Metadata"] = GLib.Variant("a{sv}", self._build_metadata_dict())
 
@@ -416,17 +890,18 @@ class TabMprisPlayer:
             invocation.return_value(None)
 
     def close(self):
+        self._closed = True
         try:
             Gio.bus_unown_name(self.owner_id)
         except Exception:
             pass
-        for reg_id in self.reg_ids:
+        for reg_id in getattr(self, "reg_ids", []):
             try:
                 self.conn.unregister_object(reg_id)
             except Exception:
                 pass
         try:
-            if not self.conn.is_closed():
+            if self.conn is not None and not self.conn.is_closed():
                 self.conn.close_sync(None)
         except Exception:
             pass
@@ -436,6 +911,7 @@ class BridgeHost:
     def __init__(self):
         self.bus_address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
         self.loop = GLib.MainLoop()
+        self.art_cache = SafeArtworkCache()
         self.players = {}
 
     def handle_message(self, msg):
@@ -446,7 +922,9 @@ class BridgeHost:
             player = self.players.get(tid)
             if player is None:
                 try:
-                    self.players[tid] = TabMprisPlayer(self.bus_address, tid, msg)
+                    self.players[tid] = TabMprisPlayer(
+                        self.bus_address, tid, msg, self.art_cache
+                    )
                 except Exception as exc:
                     log_err(f"failed to register tab {tid}: {exc}")
             else:
@@ -466,6 +944,7 @@ class BridgeHost:
         for player in list(self.players.values()):
             player.close()
         self.players.clear()
+        self.art_cache.cleanup()
         if self.loop.is_running():
             self.loop.quit()
         return False

@@ -241,7 +241,7 @@ Item {
       trackLen: deck.trackLength,
       isLong: deck.isLongTrack,
       progress: deck.progressFraction,
-      artUrl: p.trackArtUrl ? String(p.trackArtUrl) : "",
+      artUrl: TpsModel.safeArtUrl(p),
       angle: deck.platterAngle,
       shuffleSupported: deck.shuffleSupported,
       shuffleOn: deck.shuffleOn,
@@ -437,8 +437,11 @@ Item {
       var curTitle = String(deck.player.trackTitle || "")
       if (curTitle !== "" && curTitle !== deck._rawTrackTitle) {
         deck.handleTrackChange(false)
-      } else if (deck._cachedSnapshot && !deck._cachedSnapshot.artUrl && deck.player.trackArtUrl) {
-        deck._cachedSnapshot.artUrl = String(deck.player.trackArtUrl)
+      } else {
+        var safeArt = TpsModel.safeArtUrl(deck.player)
+        if (deck._cachedSnapshot && !deck._cachedSnapshot.artUrl && safeArt) {
+          deck._cachedSnapshot.artUrl = safeArt
+        }
       }
     }
   }
@@ -1256,7 +1259,7 @@ Item {
                 id: coverImg
                 anchors.fill: parent
                 anchors.margins: 1
-                source: deck.player && deck.player.trackArtUrl ? deck.player.trackArtUrl : ""
+                source: TpsModel.safeArtUrl(deck.player)
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true
                 cache: true

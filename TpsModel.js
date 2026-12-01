@@ -333,3 +333,82 @@ function tooltipLabel(player) {
   if (artist && title) return artist + " — " + title
   return title || artist || ""
 }
+
+function isDisallowedArtHost(host) {
+  var h = String(host || "").trim().toLowerCase()
+  if (!h) return true
+  if (h.charAt(0) === "[" && h.charAt(h.length - 1) === "]") {
+    h = h.slice(1, -1)
+  }
+  while (h.length > 0 && h.charAt(h.length - 1) === ".") {
+    h = h.slice(0, -1)
+  }
+  if (!h || h === "localhost" || h.indexOf("%") !== -1) return true
+  if (/(\.localhost|\.local|\.internal|\.home\.arpa)$/.test(h)) return true
+  if (h.indexOf(":") !== -1) return true
+
+  var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+  if (m) {
+    var a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4])
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true
+    if (a === 198 && (b === 18 || b === 19)) return true
+    if (a === 198 && b === 51 && c === 100) return true
+    if (a === 203 && b === 0 && c === 113) return true
+    if (a >= 224) return true
+  }
+  return false
+}
+
+function isSafeLocalArtFile(url, zenCacheOnly) {
+  if (url.indexOf("file:///") !== 0) return false
+  if (url.indexOf("?") !== -1 || url.indexOf("#") !== -1) return false
+  if (url.indexOf("..") !== -1 || url.indexOf("\\") !== -1 || /%2e/i.test(url)) return false
+  if (zenCacheOnly) {
+    return /\/tps-zen-art-[A-Za-z0-9_-]+\/[a-f0-9]{24}\.(jpg|png|webp|gif|avif)$/.test(url)
+  }
+  return true
+}
+
+function safeArtUrl(player) {
+  if (!player || !player.trackArtUrl) return ""
+  var url = String(player.trackArtUrl).trim()
+  if (!url || /[\r\n\x00-\x1f]/.test(url)) return ""
+
+  // Bridged Zen tabs may only load local files validated & fetched by tps-zen-host.py
+  if (isTpsZenPlayer(player)) {
+    return url.length <= 2048 && isSafeLocalArtFile(url, true) ? url : ""
+  }
+
+  // Unbridged browser MPRIS players must never trigger native QML network fetches
+  if (isBrowserPlayer(player)) {
+    if (url.length <= 2048 && isSafeLocalArtFile(url, false)) return url
+    if (url.length <= 524288 && /^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/.test(url)) {
+      return url
+    }
+    return ""
+  }
+
+  // Native desktop players (Spotify, VLC, mpv, etc.): local files or public HTTPS:443
+  if (url.length > 2048) return ""
+  if (isSafeLocalArtFile(url, false)) return url
+
+  var m = /^https:\/\/([^\/?#]+)(\/[^#]*)?$/i.exec(url)
+  if (!m) return ""
+  var authority = m[1]
+  if (authority.indexOf("@") !== -1 || authority.charAt(0) === "[") return ""
+
+  var host = authority
+  var colonIdx = authority.lastIndexOf(":")
+  if (colonIdx !== -1) {
+    host = authority.slice(0, colonIdx)
+    if (authority.slice(colonIdx + 1) !== "443") return ""
+  }
+  if (isDisallowedArtHost(host)) return ""
+  return url
+}
