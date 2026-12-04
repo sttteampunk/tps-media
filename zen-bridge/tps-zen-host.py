@@ -4,6 +4,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import ctypes
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -260,8 +261,10 @@ def _dns_getaddrinfo_task(ascii_host):
             _DNS_IN_FLIGHT = max(0, _DNS_IN_FLIGHT - 1)
 
 
-def _resolve_public_ips(raw_host, deadline=None):
+def _resolve_public_ips(raw_host, deadline=None, job=None):
     global _DNS_IN_FLIGHT
+    if job is not None:
+        job.raise_if_aborted()
     if deadline is not None and (deadline - time.monotonic()) <= 0:
         raise TimeoutError("deadline exceeded before DNS resolution")
 
@@ -288,11 +291,23 @@ def _resolve_public_ips(raw_host, deadline=None):
             _DNS_IN_FLIGHT = max(0, _DNS_IN_FLIGHT - 1)
             raise
 
-    remaining = None if deadline is None else max(0.001, deadline - time.monotonic())
-    try:
-        infos = fut.result(timeout=remaining)
-    except FuturesTimeoutError as exc:
-        raise TimeoutError("DNS resolution timed out") from exc
+    while True:
+        if job is not None:
+            job.raise_if_aborted()
+        if deadline is None:
+            try:
+                infos = fut.result(timeout=0.1)
+                break
+            except FuturesTimeoutError:
+                continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("DNS resolution timed out")
+        try:
+            infos = fut.result(timeout=min(remaining, 0.1))
+            break
+        except FuturesTimeoutError:
+            continue
 
     if not infos:
         raise ValueError("dns returned no addresses")
@@ -546,82 +561,329 @@ def _transcode_to_bounded_png(data):
     return bytes(png_bytes), ".png"
 
 
+class _DeadlineRawIO(io.RawIOBase):
+    """Unbuffered raw stream delegating every readinto() to _DeadlineSocket."""
+
+    def __init__(self, dsock):
+        super().__init__()
+        self._dsock = dsock
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        return self._dsock.recv_into(b)
+
+    def close(self):
+        if not self.closed:
+            super().close()
+            self._dsock.release_fp()
+
+
+class _DeadlineSocket:
+    """Socket wrapper enforcing a strict wall-clock deadline and cancellation on every I/O op."""
+
+    def __init__(self, sock, deadline, job):
+        self._sock = sock
+        self._deadline = deadline
+        self._job = job
+        self._lock = threading.Lock()
+        self._fp_refs = 0
+        self._conn_released = False
+        self._closed = False
+
+    def _remaining_or_raise(self):
+        if self._job is not None:
+            self._job.raise_if_aborted()
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("artwork wall-clock deadline exceeded")
+        return remaining
+
+    def makefile(self, mode="r", buffering=None, **_kwargs):
+        if mode != "rb":
+            raise ValueError(f"unsupported makefile mode: {mode}")
+        with self._lock:
+            self._fp_refs += 1
+        raw = _DeadlineRawIO(self)
+        if buffering == 0:
+            return raw
+        return io.BufferedReader(raw, buffer_size=ART_CHUNK_SIZE)
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        remaining = self._remaining_or_raise()
+        self._sock.settimeout(remaining)
+        try:
+            if nbytes:
+                n = self._sock.recv_into(buffer, nbytes)
+            else:
+                n = self._sock.recv_into(buffer)
+        except TimeoutError:
+            if self._job is not None:
+                self._job.raise_if_aborted()
+            raise TimeoutError("artwork wall-clock deadline exceeded")
+        except OSError:
+            if self._job is not None:
+                self._job.raise_if_aborted()
+            raise
+        if self._job is not None:
+            self._job.raise_if_aborted()
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("artwork wall-clock deadline exceeded")
+        return n
+
+    def recv(self, bufsize, flags=0):
+        buf = bytearray(bufsize)
+        n = self.recv_into(buf, bufsize, flags)
+        return bytes(buf[:n])
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data).cast("B")
+        total = len(view)
+        sent = 0
+        while sent < total:
+            remaining = self._remaining_or_raise()
+            self._sock.settimeout(remaining)
+            try:
+                n = self._sock.send(view[sent:])
+            except TimeoutError:
+                if self._job is not None:
+                    self._job.raise_if_aborted()
+                raise TimeoutError("artwork wall-clock deadline exceeded")
+            except OSError:
+                if self._job is not None:
+                    self._job.raise_if_aborted()
+                raise
+            if n <= 0:
+                raise OSError("socket connection broken during send")
+            sent += n
+
+    def settimeout(self, timeout):
+        remaining = self._remaining_or_raise()
+        eff = remaining if timeout is None else min(timeout, remaining)
+        self._sock.settimeout(max(0.001, eff))
+
+    def gettimeout(self):
+        return self._sock.gettimeout()
+
+    def shutdown_io(self):
+        try:
+            socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def release_fp(self):
+        should_close = False
+        with self._lock:
+            self._fp_refs = max(0, self._fp_refs - 1)
+            if self._conn_released and self._fp_refs == 0 and not self._closed:
+                self._closed = True
+                should_close = True
+        if should_close:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    def close(self):
+        # HTTPConnection.getresponse() calls close() when Connection: close is set;
+        # keep the socket open while the active HTTPResponse stream still holds fp_refs.
+        should_close = False
+        with self._lock:
+            self._conn_released = True
+            if self._fp_refs == 0 and not self._closed:
+                self._closed = True
+                should_close = True
+        if should_close:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    def force_close(self):
+        with self._lock:
+            already = self._closed
+            self._closed = True
+        self.shutdown_io()
+        if not already:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+
+class _TrackedHTTPResponse(http.client.HTTPResponse):
+    """HTTPResponse that registers itself on the active _FetchJob before reading headers."""
+
+    def __init__(self, sock, debuglevel=0, method=None, url=None):
+        super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+        job = getattr(sock, "_job", None)
+        if job is not None:
+            job.set_active_response(self)
+
+
 class _FetchJob:
     def __init__(self, raw_url):
         self.raw_url = raw_url
         self.cancelled = threading.Event()
+        self.timed_out = threading.Event()
         self.lock = threading.Lock()
         self.subscribers = {}  # tab_id -> callback
-        self.active_sock = None
+        self._active_raw_sock = None
+        self._active_dsock = None
+        self._active_resp = None
         self.running = False
 
     def is_cancelled(self):
         return self.cancelled.is_set()
 
-    def set_active_socket(self, sock):
+    def is_aborted(self):
+        return self.cancelled.is_set() or self.timed_out.is_set()
+
+    def raise_if_aborted(self):
+        if self.cancelled.is_set():
+            raise FetchCancelledError("fetch cancelled")
+        if self.timed_out.is_set():
+            raise TimeoutError("artwork wall-clock deadline exceeded")
+
+    @staticmethod
+    def _shutdown_and_close_raw(raw_sock):
+        try:
+            raw_sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+
+    def set_active_raw_sock(self, raw_sock):
         with self.lock:
-            self.active_sock = sock
-            should_close = self.cancelled.is_set() and sock is not None
-        if should_close:
+            self._active_raw_sock = raw_sock
+            aborted = self.is_aborted()
+        if aborted and raw_sock is not None:
+            self._shutdown_and_close_raw(raw_sock)
+
+    def set_active_dsock(self, dsock):
+        with self.lock:
+            self._active_raw_sock = None
+            self._active_dsock = dsock
+            aborted = self.is_aborted()
+        if aborted and dsock is not None:
+            dsock.force_close()
+
+    def set_active_response(self, resp):
+        with self.lock:
+            self._active_resp = resp
+            aborted = self.is_aborted()
+        if aborted and resp is not None:
+            self.abort_active_io()
+
+    def abort_active_io(self):
+        with self.lock:
+            raw_sock = self._active_raw_sock
+            dsock = self._active_dsock
+            resp = self._active_resp
+
+        # Shut down the underlying OS socket first to wake any blocked connect/TLS/recv/send.
+        if dsock is not None:
+            dsock.shutdown_io()
+        if raw_sock is not None:
+            self._shutdown_and_close_raw(raw_sock)
+        if resp is not None:
             try:
-                sock.close()
+                resp.close()
             except Exception:
                 pass
+        if dsock is not None:
+            dsock.force_close()
+
+    def close_and_clear_active_io(self):
+        with self.lock:
+            raw_sock = self._active_raw_sock
+            dsock = self._active_dsock
+            resp = self._active_resp
+            self._active_raw_sock = None
+            self._active_dsock = None
+            self._active_resp = None
+
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if dsock is not None:
+            dsock.force_close()
+        if raw_sock is not None:
+            self._shutdown_and_close_raw(raw_sock)
+
+    def mark_timed_out(self):
+        self.timed_out.set()
+        self.abort_active_io()
 
     def cancel(self):
         with self.lock:
             self.cancelled.set()
             self.subscribers.clear()
-            sock = self.active_sock
-            self.active_sock = None
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        self.abort_active_io()
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPS connection pinned directly to a pre-validated IP to prevent DNS rebinding."""
+    """HTTPS connection pinned directly to a pre-validated IP with strict wall-clock deadlines."""
 
-    def __init__(self, pinned_ip, family, server_hostname, timeout, context, job=None):
-        super().__init__(host=server_hostname, port=443, timeout=timeout, context=context)
+    response_class = _TrackedHTTPResponse
+
+    def __init__(self, pinned_ip, family, server_hostname, deadline, context, job=None):
+        remaining = max(0.001, deadline - time.monotonic())
+        super().__init__(host=server_hostname, port=443, timeout=remaining, context=context)
         self._pinned_ip = pinned_ip
         self._family = family
         self._server_hostname = server_hostname
+        self._deadline = deadline
         self._job = job
 
-    def connect(self):
-        if self._job is not None and self._job.is_cancelled():
-            raise FetchCancelledError("fetch cancelled before connect")
-        sock = socket.socket(self._family, socket.SOCK_STREAM)
+    def _remaining_or_raise(self):
         if self._job is not None:
-            self._job.set_active_socket(sock)
+            self._job.raise_if_aborted()
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("artwork wall-clock deadline exceeded")
+        return remaining
+
+    def connect(self):
+        remaining = self._remaining_or_raise()
+        raw_sock = socket.socket(self._family, socket.SOCK_STREAM)
+        if self._job is not None:
+            self._job.set_active_raw_sock(raw_sock)
         try:
-            sock.settimeout(self.timeout)
+            raw_sock.settimeout(remaining)
             if self._family == socket.AF_INET6:
-                sock.connect((self._pinned_ip, 443, 0, 0))
+                raw_sock.connect((self._pinned_ip, 443, 0, 0))
             else:
-                sock.connect((self._pinned_ip, 443))
-            if self._job is not None and self._job.is_cancelled():
-                raise FetchCancelledError("fetch cancelled during connect")
-            wrapped = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
-            self.sock = wrapped
-            if self._job is not None:
-                self._job.set_active_socket(wrapped)
+                raw_sock.connect((self._pinned_ip, 443))
+
+            remaining = self._remaining_or_raise()
+            raw_sock.settimeout(remaining)
+            tls_sock = self._context.wrap_socket(
+                raw_sock,
+                server_hostname=self._server_hostname,
+            )
         except Exception:
-            if self._job is not None:
-                self._job.set_active_socket(None)
             try:
-                sock.close()
+                raw_sock.close()
             except Exception:
                 pass
+            if self._job is not None:
+                self._job.raise_if_aborted()
             raise
 
-    def close(self):
+        dsock = _DeadlineSocket(tls_sock, self._deadline, self._job)
+        self.sock = dsock
         if self._job is not None:
-            self._job.set_active_socket(None)
-        super().close()
+            self._job.set_active_dsock(dsock)
+            if self._job.is_aborted():
+                dsock.force_close()
+                self._job.raise_if_aborted()
 
 
 class SafeArtworkCache:
@@ -826,126 +1088,141 @@ class SafeArtworkCache:
             for _tid, cb in subs:
                 GLib.idle_add(cb, file_uri)
 
-    def _fetch_image_bytes(self, initial_url, job=None):
-        deadline = time.monotonic() + ART_TOTAL_TIMEOUT_SEC
+    def _fetch_image_bytes(self, initial_url, job=None, total_timeout_sec=ART_TOTAL_TIMEOUT_SEC):
+        active_job = job if job is not None else _FetchJob(initial_url)
+        deadline = time.monotonic() + total_timeout_sec
         current_url = initial_url
 
-        for _hop in range(ART_MAX_REDIRECTS + 1):
-            if job is not None and job.is_cancelled():
-                raise FetchCancelledError("fetch cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("artwork fetch timed out")
+        watchdog = threading.Timer(total_timeout_sec, active_job.mark_timed_out)
+        watchdog.daemon = True
+        watchdog.start()
 
-            raw_host, target = _validate_and_parse_https_url(current_url)
-            ascii_host, addresses = _resolve_public_ips(raw_host, deadline=deadline)
-
-            last_exc = None
-            conn = None
-            resp = None
-            for family, pinned_ip in addresses:
-                if job is not None and job.is_cancelled():
-                    raise FetchCancelledError("fetch cancelled")
+        try:
+            for _hop in range(ART_MAX_REDIRECTS + 1):
+                active_job.raise_if_aborted()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("artwork fetch timed out")
-                candidate = PinnedHTTPSConnection(
-                    pinned_ip=pinned_ip,
-                    family=family,
-                    server_hostname=ascii_host,
-                    timeout=remaining,
-                    context=self._ssl_ctx,
-                    job=job,
+                    raise TimeoutError("artwork wall-clock deadline exceeded")
+
+                raw_host, target = _validate_and_parse_https_url(current_url)
+                ascii_host, addresses = _resolve_public_ips(
+                    raw_host, deadline=deadline, job=active_job
                 )
-                try:
-                    candidate.request(
-                        "GET",
-                        target,
-                        headers={
-                            "Host": ascii_host,
-                            "User-Agent": "tps-media-art/1.0",
-                            "Accept": "image/webp,image/png,image/jpeg,image/gif;q=0.9",
-                            "Accept-Encoding": "identity",
-                            "Connection": "close",
-                        },
-                    )
-                    resp = candidate.getresponse()
-                    conn = candidate
-                    break
-                except FetchCancelledError:
-                    try:
-                        candidate.close()
-                    except Exception:
-                        pass
-                    raise
-                except Exception as exc:
-                    last_exc = exc
-                    try:
-                        candidate.close()
-                    except Exception:
-                        pass
 
-            if conn is None or resp is None:
-                if job is not None and job.is_cancelled():
-                    raise FetchCancelledError("fetch cancelled")
-                raise last_exc or OSError("could not connect to artwork host")
-
-            try:
-                status = resp.status
-                if status in (301, 302, 303, 307, 308):
-                    location = resp.getheader("Location")
-                    if not location:
-                        return None
-                    current_url = urllib.parse.urljoin(current_url, location.strip())
-                    continue
-
-                if status != 200:
-                    return None
-
-                content_encoding = (resp.getheader("Content-Encoding") or "").strip().lower()
-                if content_encoding not in ("", "identity"):
-                    return None
-
-                content_type = resp.getheader("Content-Type") or ""
-                if content_type.split(";", 1)[0].strip().lower() not in ALLOWED_IMAGE_TYPES:
-                    return None
-
-                content_length = resp.getheader("Content-Length")
-                if content_length is not None:
-                    try:
-                        if int(content_length) > ART_MAX_BYTES:
-                            return None
-                    except ValueError:
-                        return None
-
-                buf = bytearray()
-                while True:
-                    if job is not None and job.is_cancelled():
-                        raise FetchCancelledError("fetch cancelled during body read")
+                last_exc = None
+                conn = None
+                resp = None
+                for family, pinned_ip in addresses:
+                    active_job.raise_if_aborted()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError("artwork body read timed out")
-                    if conn.sock is not None:
-                        conn.sock.settimeout(remaining)
-                    chunk = resp.read(ART_CHUNK_SIZE)
-                    if not chunk:
+                        raise TimeoutError("artwork wall-clock deadline exceeded")
+                    candidate = PinnedHTTPSConnection(
+                        pinned_ip=pinned_ip,
+                        family=family,
+                        server_hostname=ascii_host,
+                        deadline=deadline,
+                        context=self._ssl_ctx,
+                        job=active_job,
+                    )
+                    try:
+                        candidate.request(
+                            "GET",
+                            target,
+                            headers={
+                                "Host": ascii_host,
+                                "User-Agent": "tps-media-art/1.0",
+                                "Accept": "image/webp,image/png,image/jpeg,image/gif;q=0.9",
+                                "Accept-Encoding": "identity",
+                                "Connection": "close",
+                            },
+                        )
+                        resp = candidate.getresponse()
+                        conn = candidate
                         break
-                    buf.extend(chunk)
-                    if len(buf) > ART_MAX_BYTES:
+                    except (FetchCancelledError, TimeoutError):
+                        try:
+                            candidate.close()
+                        except Exception:
+                            pass
+                        active_job.close_and_clear_active_io()
+                        raise
+                    except Exception as exc:
+                        last_exc = exc
+                        try:
+                            candidate.close()
+                        except Exception:
+                            pass
+                        active_job.close_and_clear_active_io()
+                        active_job.raise_if_aborted()
+
+                if conn is None or resp is None:
+                    active_job.raise_if_aborted()
+                    raise last_exc or OSError("could not connect to artwork host")
+
+                try:
+                    status = resp.status
+                    if status in (301, 302, 303, 307, 308):
+                        location = resp.getheader("Location")
+                        if not location:
+                            return None
+                        current_url = urllib.parse.urljoin(current_url, location.strip())
+                        continue
+
+                    if status != 200:
                         return None
 
-                data = bytes(buf)
-                ext = _detect_image_ext(data, content_type)
-                if ext is None:
-                    return None
-                return data, ext
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                    content_encoding = (resp.getheader("Content-Encoding") or "").strip().lower()
+                    if content_encoding not in ("", "identity"):
+                        return None
 
-        return None
+                    content_type = resp.getheader("Content-Type") or ""
+                    if content_type.split(";", 1)[0].strip().lower() not in ALLOWED_IMAGE_TYPES:
+                        return None
+
+                    content_length = resp.getheader("Content-Length")
+                    if content_length is not None:
+                        try:
+                            if int(content_length) > ART_MAX_BYTES:
+                                return None
+                        except ValueError:
+                            return None
+
+                    buf = bytearray()
+                    while True:
+                        active_job.raise_if_aborted()
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("artwork body read exceeded wall-clock deadline")
+                        chunk = resp.read1(ART_CHUNK_SIZE)
+                        if not chunk:
+                            active_job.raise_if_aborted()
+                            if time.monotonic() > deadline:
+                                raise TimeoutError("artwork body read exceeded wall-clock deadline")
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > ART_MAX_BYTES:
+                            return None
+
+                    data = bytes(buf)
+                    ext = _detect_image_ext(data, content_type)
+                    if ext is None:
+                        return None
+                    return data, ext
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    active_job.close_and_clear_active_io()
+
+            return None
+        finally:
+            watchdog.cancel()
+            active_job.close_and_clear_active_io()
 
     def _store_file(self, raw_url, data, ext):
         filename = f"{secrets.token_hex(12)}{ext}"
