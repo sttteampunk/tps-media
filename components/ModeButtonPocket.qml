@@ -1,4 +1,5 @@
 import QtQuick
+import "PadPaint.js" as PadPaint
 
 // Tight recessed TP-7 pocket auto-aligned to platter tangent + matte pads
 Item {
@@ -29,91 +30,14 @@ Item {
     return Math.atan2(dy, dx) - Math.PI / 2
   }
 
-  Canvas {
-    id: pocketCanvas
-    z: 0
+  RecessedPocket {
     anchors.fill: parent
-    property real angle: pocket.tangentAngle
-    property color fgTint: pocket.fg
-    property bool isLight: pocket.lightMode
-
-    Component.onCompleted: requestPaint()
-    onAngleChanged: requestPaint()
-    onFgTintChanged: requestPaint()
-    onIsLightChanged: requestPaint()
-    onWidthChanged: requestPaint()
-    onHeightChanged: requestPaint()
-
-    onPaint: {
-      var ctx = getContext("2d")
-      ctx.reset()
-      var sc = Math.min(width, height) / 64.0
-      if (sc <= 0) return
-
-      var cx = 32
-      var cy = 32
-      var hs = 13.75
-      var r = 14.2
-
-      function stadiumPath(rad) {
-        ctx.beginPath()
-        ctx.arc(-hs, 0, rad, Math.PI / 2, -Math.PI / 2, false)
-        ctx.arc(hs, 0, rad, -Math.PI / 2, Math.PI / 2, false)
-        ctx.closePath()
-      }
-
-      ctx.save()
-      ctx.scale(sc, sc)
-      ctx.translate(cx, cy)
-      ctx.rotate(angle)
-
-      // 1. Quiet milled recess floor
-      ctx.save()
-      stadiumPath(r)
-      ctx.clip()
-
-      var floorGrad = ctx.createLinearGradient(0, -r, 0, r)
-      if (isLight) {
-        floorGrad.addColorStop(0.00, "rgba(0, 0, 0, 0.16)")
-        floorGrad.addColorStop(0.45, "rgba(0, 0, 0, 0.09)")
-        floorGrad.addColorStop(1.00, "rgba(0, 0, 0, 0.04)")
-      } else {
-        floorGrad.addColorStop(0.00, "rgba(0, 0, 0, 0.64)")
-        floorGrad.addColorStop(0.55, "rgba(0, 0, 0, 0.42)")
-        floorGrad.addColorStop(1.00, "rgba(0, 0, 0, 0.24)")
-      }
-      ctx.fillStyle = floorGrad
-      ctx.fillRect(-64, -64, 128, 128)
-
-      // 2. Soft inner drop shadow cast from upper-left milled wall
-      var innerShadow = ctx.createLinearGradient(0, -r, 0, -r + 5)
-      innerShadow.addColorStop(0.00, isLight ? "rgba(0, 0, 0, 0.24)" : "rgba(0, 0, 0, 0.78)")
-      innerShadow.addColorStop(1.00, "rgba(0, 0, 0, 0.00)")
-      stadiumPath(r - 0.5)
-      ctx.lineWidth = 2.0
-      ctx.strokeStyle = innerShadow
-      ctx.stroke()
-
-      ctx.restore()
-
-      // 3. Restrained recessed lip contour
-      var rimGrad = ctx.createLinearGradient(0, -r, 0, r)
-      if (isLight) {
-        rimGrad.addColorStop(0.00, "rgba(0, 0, 0, 0.24)")
-        rimGrad.addColorStop(0.50, "rgba(0, 0, 0, 0.10)")
-        rimGrad.addColorStop(1.00, "rgba(255, 255, 255, 0.78)")
-      } else {
-        rimGrad.addColorStop(0.00, "rgba(0, 0, 0, 0.52)")
-        rimGrad.addColorStop(0.48, Qt.rgba(fgTint.r, fgTint.g, fgTint.b, 0.07))
-        rimGrad.addColorStop(1.00, Qt.rgba(fgTint.r, fgTint.g, fgTint.b, 0.19))
-      }
-      stadiumPath(r)
-      ctx.lineWidth = 0.9
-      ctx.strokeStyle = rimGrad
-      ctx.stroke()
-
-      ctx.restore()
-    }
+    angle: pocket.tangentAngle
+    uiScale: pocket.sc
+    halfSpan: 13.75
+    pocketRadius: 14.2
+    fgTint: pocket.fg
+    isLight: pocket.lightMode
   }
 
   // Shuffle matte pad (bottom-left inside pocket)
@@ -187,66 +111,39 @@ Item {
         var cx = 12
         var cy = 12
         var r = 11.0
+        const paint = PadPaint.paint(ctx, cx - r, 2 * r, fgCol, accCol, isLight, isActive, isHovered, isPressed)
 
         // 1. Subtle seated drop shadow inside the pocket
         ctx.beginPath()
         ctx.arc(cx + 0.5, cy + 0.7, r, 0, Math.PI * 2)
-        ctx.fillStyle = isLight ? "rgba(0, 0, 0, 0.16)" : "rgba(0, 0, 0, 0.58)"
+        ctx.fillStyle = paint.shadow
         ctx.fill()
 
         // 2. Solid matte circular cap
-        var capGrad = ctx.createLinearGradient(cx - r, cy - r, cx + r, cy + r)
-        if (isLight) {
-          var topL = isPressed ? 196 : (isHovered ? 236 : 224)
-          var botL = isPressed ? 182 : (isHovered ? 210 : 196)
-          capGrad.addColorStop(0.0, "rgba(" + topL + "," + topL + "," + (topL + 2) + ",0.98)")
-          capGrad.addColorStop(1.0, "rgba(" + botL + "," + botL + "," + (botL + 3) + ",0.98)")
-        } else {
-          var topD = isPressed ? 22 : (isHovered ? 44 : 34)
-          var botD = isPressed ? 14 : (isHovered ? 26 : 19)
-          capGrad.addColorStop(0.0, "rgba(" + topD + "," + topD + "," + (topD + 3) + ",0.98)")
-          capGrad.addColorStop(1.0, "rgba(" + botD + "," + botD + "," + (botD + 2) + ",0.98)")
-        }
         ctx.beginPath()
         ctx.arc(cx, cy, r, 0, Math.PI * 2)
-        ctx.fillStyle = capGrad
+        ctx.fillStyle = paint.cap
         ctx.fill()
 
         // Subtle accent wash when active
         if (isActive) {
           ctx.beginPath()
           ctx.arc(cx, cy, r, 0, Math.PI * 2)
-          ctx.fillStyle = Qt.rgba(accCol.r, accCol.g, accCol.b, isLight ? 0.14 : 0.12)
+          ctx.fillStyle = paint.wash
           ctx.fill()
         }
 
         // 3. Soft directional cap chamfer
-        var bevelGrad = ctx.createLinearGradient(cx - r, cy - r, cx + r, cy + r)
-        if (isLight) {
-          bevelGrad.addColorStop(0.0, "rgba(255, 255, 255, 0.85)")
-          bevelGrad.addColorStop(0.55, "rgba(0, 0, 0, 0.08)")
-          bevelGrad.addColorStop(1.0, "rgba(0, 0, 0, 0.24)")
-        } else if (isActive) {
-          bevelGrad.addColorStop(0.0, Qt.rgba(accCol.r, accCol.g, accCol.b, 0.42))
-          bevelGrad.addColorStop(0.55, Qt.rgba(accCol.r, accCol.g, accCol.b, 0.12))
-          bevelGrad.addColorStop(1.0, "rgba(0, 0, 0, 0.48)")
-        } else {
-          bevelGrad.addColorStop(0.0, isHovered ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.15)")
-          bevelGrad.addColorStop(0.55, "rgba(255, 255, 255, 0.03)")
-          bevelGrad.addColorStop(1.0, "rgba(0, 0, 0, 0.50)")
-        }
         ctx.beginPath()
         ctx.arc(cx, cy, r - 0.35, 0, Math.PI * 2)
         ctx.lineWidth = 0.85
-        ctx.strokeStyle = bevelGrad
+        ctx.strokeStyle = paint.bevel
         ctx.stroke()
 
         // 4. Crisp centered vector glyph (slight press travel)
         ctx.save()
         if (isPressed) ctx.translate(0.3, 0.4)
-        var iconAlpha = isActive ? 1.0 : (isHovered ? 0.95 : 0.78)
-        var ic = isActive ? accCol : fgCol
-        ctx.strokeStyle = Qt.rgba(ic.r, ic.g, ic.b, iconAlpha)
+        ctx.strokeStyle = paint.icon
         ctx.lineWidth = 1.3
         ctx.lineCap = "round"
         ctx.lineJoin = "round"

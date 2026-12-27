@@ -18,7 +18,7 @@ Rectangle {
   property bool bloomOled: false
   property string fontFamily: Style.font.family
   property real cornerRad: Style.cornerRadius
-  property real smallRad: 4
+  required property real oledRadius
 
   function s(v) { return Math.round(v * uiScale) }
   function sf(v) { return v * uiScale }
@@ -47,7 +47,7 @@ Rectangle {
     anchors.rightMargin: snapCard.s(8)
     width: snapCard.s(84)
     height: snapCard.s(34)
-    radius: snapCard.smallRad
+    radius: snapCard.oledRadius
     color: snapCard.oledBg
     border.width: 0
 
@@ -115,7 +115,7 @@ Rectangle {
       z: 3
       anchors.fill: parent
       uiScale: snapCard.uiScale
-      radius: snapCard.smallRad
+      radius: snapCard.oledRadius
       hovered: false
       tintColor: snapCard.accentColor
       lightMode: snapCard.isLightTheme

@@ -16,9 +16,9 @@ Item {
   LayoutMirroring.enabled: false
   LayoutMirroring.childrenInherit: true
 
-  // ---- Native resolution-independent UI scale (baseline 315x336) ----
+  // ---- Native resolution-independent UI scale (baseline 330x336) ----
   readonly property real uiScale: (width > 0 && height > 0)
-    ? Math.max(0.5, Math.min(width / 315.0, height / 336.0))
+    ? Math.max(0.5, Math.min(width / 330.0, height / 336.0))
     : 1.0
   function s(v) { return Math.round(v * uiScale) }
   function sf(v) { return v * uiScale }
@@ -49,8 +49,8 @@ Item {
   readonly property bool bloomProgress: !!(widget && widget.bloomProgress && accentBloomAllowed)
   readonly property bool bloomRail: !!(widget && widget.bloomRail && accentBloomAllowed)
 
-  // ---- Pure BPM clock for active rail LED pulse (only runs in BPM mode while popup is open & playing) ----
-  property real bpmLedLevel: 1.0
+  // ---- Pure BPM clock for active key pulse (only runs in BPM mode while popup is open & playing) ----
+  property real bpmKeyLevel: 1.0
   readonly property bool bpmClockActive: deck.popupOpen
     && deck.isPlaying
     && deck.bpmMode
@@ -85,14 +85,14 @@ Item {
     id: bpmBeatAnim
     NumberAnimation {
       target: deck
-      property: "bpmLedLevel"
+      property: "bpmKeyLevel"
       to: 1.0
       duration: 40
       easing.type: Easing.OutQuad
     }
     NumberAnimation {
       target: deck
-      property: "bpmLedLevel"
+      property: "bpmKeyLevel"
       to: 0.40
       duration: Math.max(110, Math.round(deck.bpmPeriodMs * 0.72))
       easing.type: Easing.OutCubic
@@ -102,7 +102,7 @@ Item {
   NumberAnimation {
     id: bpmResetAnim
     target: deck
-    property: "bpmLedLevel"
+    property: "bpmKeyLevel"
     to: 1.0
     duration: Style.duration(160)
     easing.type: Easing.OutCubic
@@ -121,10 +121,12 @@ Item {
   readonly property color borderNormal: Util.alpha(fg, isLightTheme ? 0.20 : 0.24)
 
   // Pitch-black hardware OLED palette (matches real Silver TP-7 on light themes)
+  readonly property real oledRadius: 4
   readonly property color oledBg: isLightTheme ? Qt.rgba(0.05, 0.05, 0.06, 0.94) : Qt.rgba(0, 0, 0, 0.42)
   readonly property color oledFg: isLightTheme ? Qt.rgba(0.95, 0.95, 0.96, 1.0) : fg
 
   readonly property real cornerRad: Style.cornerRadius
+  readonly property real outerCornerRadius: Math.max(cornerRad, s(8))
   readonly property real smallRad: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Math.max(2, s(4))) : 0
 
   // ---- Platter physics & angular scrub state ----
@@ -322,18 +324,18 @@ Item {
     rollCleanupTimer.restart()
   }
 
-  function switchByStep(delta) {
+  function switchByStep(delta, controlOnly) {
     if (!widget || players.length < 2) return
     var snap = captureSnapshot()
     _manualSwitchInFlight = true
     _pendingTrackDir = 0
     pushRoll("y", delta >= 0 ? 1 : -1, snap)
-    widget.stepPlayer(delta)
+    widget.stepPlayer(delta, controlOnly)
     _manualSwitchInFlight = false
     syncCachedPlayer()
   }
 
-  function switchToPlayer(targetPlayer) {
+  function switchToPlayer(targetPlayer, controlOnly) {
     if (!widget || !targetPlayer) return
     var targetKey = TpsModel.playerKey(targetPlayer)
     var currentKey = player ? TpsModel.playerKey(player) : ""
@@ -346,7 +348,8 @@ Item {
     _manualSwitchInFlight = true
     _pendingTrackDir = 0
     pushRoll("y", dir, snap)
-    widget.selectPlayerTransfer(targetPlayer)
+    if (controlOnly) widget.selectPlayerOnly(targetPlayer)
+    else widget.selectPlayerTransfer(targetPlayer)
     _manualSwitchInFlight = false
     syncCachedPlayer()
   }
@@ -446,7 +449,7 @@ Item {
     }
   }
 
-  // ---- Inline floating tooltip inside deck (for rail pills & volume fader) ----
+  // ---- Inline floating tooltip inside deck (for player keys & volume fader) ----
   property string hoverTipText: ""
   property real hoverTipX: 0
   property real hoverTipY: 0
@@ -501,7 +504,7 @@ Item {
   }
 
   // ---- Scaled layout geometry ----
-  readonly property int railWidth: s(16)
+  readonly property int railWidth: s(31)
   readonly property int railGap: s(8)
   readonly property int bottomRowHeight: s(44)
   readonly property int rowGap: s(8)
@@ -546,6 +549,21 @@ Item {
       }
     }
 
+    RecessedPocket {
+      visible: deck.players.length > 0
+      x: railContainer.bleed
+      y: railContainer.bleed
+      width: deck.railWidth
+      height: Math.min(deck.bezelHeight, railColumn.implicitHeight - 2 * railContainer.bleed)
+      angle: -Math.PI / 2
+      uiScale: deck.uiScale
+      pocketRadius: width / (2 * uiScale) - 0.6
+      cornerRadius: 5
+      halfSpan: Math.max(0, (height - width) / (2 * uiScale))
+      fgTint: deck.fg
+      isLight: deck.isLightTheme
+    }
+
     Flickable {
       id: railFlick
       anchors.fill: parent
@@ -569,9 +587,9 @@ Item {
         id: railColumn
         width: deck.railWidth
         anchors.horizontalCenter: parent.horizontalCenter
-        topPadding: railContainer.bleed
-        bottomPadding: railContainer.bleed
-        spacing: deck.s(5)
+        topPadding: railContainer.bleed + deck.s(2)
+        bottomPadding: topPadding
+        spacing: 0
 
         Repeater {
           model: deck.players
@@ -590,105 +608,26 @@ Item {
             }
 
             width: deck.railWidth
-            height: deck.s(28)
+            height: deck.s(27)
             anchors.horizontalCenter: parent.horizontalCenter
-            anchors.horizontalCenterOffset: deck.s(1)
 
-            // Translucent glass key matching transport buttons (neutral 1px border)
-            Rectangle {
-              id: pillBody
-              z: 0
+            PlayerKey {
               anchors.fill: parent
-              radius: deck.smallRad
-              color: pillMouse.validHover && pillMouse.pressed
-                ? Util.alpha(deck.fg, 0.14)
-                : (pillMouse.validHover ? Util.alpha(deck.fg, 0.08) : deck.innerBg)
-              border.width: 1
-              border.color: pillMouse.validHover
-                ? Util.alpha(deck.fg, deck.isLightTheme ? 0.34 : 0.38)
-                : deck.borderNormal
-
-              Behavior on color { ColorAnimation { duration: Style.duration(100) } }
-              Behavior on border.color { ColorAnimation { duration: Style.duration(100) } }
-            }
-
-            // Phosphor bloom behind the circular LED (pulses with BPM clock on active player)
-            MultiEffect {
-              z: 1
-              anchors.fill: pillLed
-              scale: pillLed.scale
-              visible: deck.bloomRail && (pill.isCurrent || pill.isBgPlaying)
-              source: pillLed
-              autoPaddingEnabled: true
-              shadowEnabled: true
-              shadowHorizontalOffset: 0
-              shadowVerticalOffset: 0
-              shadowColor: deck.accentColor
-              shadowOpacity: pill.isCurrent
-                ? (deck.bloomShadowOpacity * (0.35 + 0.65 * deck.bpmLedLevel))
-                : (deck.bloomShadowOpacity * 0.45)
-              blurMax: Math.max(8, deck.s(12))
-              shadowBlur: deck.bloomShadowBlurWide
-              shadowScale: deck.bloomShadowScaleSolid
-            }
-
-            // Unified subpixel-centered circular LED across all three player states
-            Canvas {
-              id: pillLed
-              z: 2
-              anchors.fill: parent
-              opacity: pill.isCurrent ? deck.bpmLedLevel : 1.0
-              scale: pill.isCurrent ? (0.88 + 0.12 * deck.bpmLedLevel) : 1.0
-
-              property bool isActive: pill.isCurrent
-              property bool isBg: pill.isBgPlaying
-              property color ledCol: deck.accentColor
-              property real pausedAlpha: pillMouse.validHover ? 0.36 : (deck.isLightTheme ? 0.22 : 0.18)
-              property real scaleFactor: deck.uiScale
-
-              Behavior on pausedAlpha { NumberAnimation { duration: Style.duration(120) } }
-
-              Component.onCompleted: requestPaint()
-              onIsActiveChanged: requestPaint()
-              onIsBgChanged: requestPaint()
-              onLedColChanged: requestPaint()
-              onPausedAlphaChanged: if (!isActive && !isBg) requestPaint()
-              onScaleFactorChanged: requestPaint()
-              onWidthChanged: requestPaint()
-              onHeightChanged: requestPaint()
-
-              onPaint: {
-                var ctx = getContext("2d")
-                ctx.reset()
-                if (width <= 2 || height <= 2) return
-                var sc = scaleFactor > 0 ? scaleFactor : 1.0
-                var cx = width / 2
-                var cy = height / 2
-                var r = Math.max(2.5, 3.5 * sc)
-
-                ctx.beginPath()
-                ctx.arc(cx, cy, r, 0, Math.PI * 2)
-                var g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r)
-                if (isActive) {
-                  g.addColorStop(0.00, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, 1.00))
-                  g.addColorStop(0.58, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, 0.92))
-                  g.addColorStop(1.00, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, 0.22))
-                } else if (isBg) {
-                  g.addColorStop(0.00, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, 0.56))
-                  g.addColorStop(0.58, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, 0.46))
-                  g.addColorStop(1.00, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, 0.10))
-                } else {
-                  g.addColorStop(0.00, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, pausedAlpha))
-                  g.addColorStop(0.58, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, pausedAlpha * 0.90))
-                  g.addColorStop(1.00, Qt.rgba(ledCol.r, ledCol.g, ledCol.b, pausedAlpha * 0.22))
-                }
-                ctx.fillStyle = g
-                ctx.fill()
-              }
+              fg: deck.fg
+              accentColor: deck.accentColor
+              lightMode: deck.isLightTheme
+              hovered: pillMouse.validHover
+              pressed: pillMouse.validHover && pillMouse.pressed
+              selected: pill.isCurrent
+              playing: pill.isBgPlaying
+              uiScale: deck.uiScale
+              pulse: pill.isCurrent ? deck.bpmKeyLevel : 1
+              bloom: deck.bloomRail
             }
 
             MouseArea {
               id: pillMouse
+              acceptedButtons: Qt.LeftButton | Qt.RightButton
               z: 3
               anchors.fill: parent
               hoverEnabled: true
@@ -707,7 +646,7 @@ Item {
                 else deck.hideDeckTip()
               }
               onClicked: function(mouse) {
-                if (!inHiddenBleed(mouse.y)) deck.switchToPlayer(pill.modelData)
+                if (!inHiddenBleed(mouse.y)) deck.switchToPlayer(pill.modelData, mouse.button === Qt.RightButton)
               }
             }
           }
@@ -765,7 +704,9 @@ Item {
           bloomOled: deck.bloomOled
           fontFamily: deck.fontFamily
           cornerRad: deck.cornerRad
-          smallRad: deck.smallRad
+          topLeftRadius: deck.outerCornerRadius
+          topRightRadius: deck.outerCornerRadius
+          oledRadius: deck.oledRadius
         }
       }
 
@@ -776,6 +717,8 @@ Item {
         width: deck.mainWidth
         height: deck.bezelHeight
         radius: deck.cornerRad
+        topLeftRadius: deck.outerCornerRadius
+        topRightRadius: deck.outerCornerRadius
         color: deck.innerBg
         border.width: 1
         border.color: deck.borderNormal
@@ -802,7 +745,7 @@ Item {
           anchors.rightMargin: deck.s(8)
           width: deck.s(84)
           height: deck.s(34)
-          radius: deck.smallRad
+          radius: deck.oledRadius
           color: deck.oledBg
           border.width: 0
 
@@ -996,6 +939,10 @@ Item {
             onPaint: {
               var ctx = getContext("2d")
               ctx.reset()
+              const r = oledBox.radius - 1
+              ctx.beginPath()
+              ctx.roundedRect(0, 0, width, height, r, r)
+              ctx.clip()
               ctx.fillStyle = "rgba(0, 0, 0, 0.24)"
               for (var row = 1; row < height; row += 2) {
                 ctx.fillRect(0, row, width, 1)
@@ -1008,7 +955,7 @@ Item {
             z: 3
             anchors.fill: parent
             uiScale: deck.uiScale
-            radius: deck.smallRad
+            radius: oledBox.radius
             hovered: oledMouse.containsMouse
             tintColor: deck.accentColor
             lightMode: deck.isLightTheme
@@ -1048,7 +995,8 @@ Item {
             enabled: deck.players.length > 1
             hoverEnabled: true
             cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-            onClicked: deck.switchByStep(-1)
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: mouse => deck.switchByStep(-1, mouse.button === Qt.RightButton)
           }
         }
 
@@ -1075,7 +1023,8 @@ Item {
             enabled: deck.players.length > 1
             hoverEnabled: true
             cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-            onClicked: deck.switchByStep(1)
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: mouse => deck.switchByStep(1, mouse.button === Qt.RightButton)
           }
         }
 
@@ -1459,6 +1408,7 @@ Item {
 
     TransportButton {
       x: 0
+      bottomLeftRadius: deck.outerCornerRadius
       width: bottomRow.btnWidth
       height: bottomRow.height
       glyph: "󰒮"

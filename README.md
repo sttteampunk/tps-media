@@ -25,9 +25,9 @@
 
 - **Per-Player Cava Bar Visualizer** — 12-bar mirrored waveform on horizontal or vertical bars, isolated directly to the active player's PipeWire output stream rather than system-wide audio. Smoothly transitions to a pause glyph when playback stops.
 - **Interactive Turntable Platter** — Rotating vinyl disc with tilted album art, split radial seam, and CNC spanner-pin metal hub. Drag the platter rim to scrub (`30s` per full revolution), hover to slow down in fixed mode, or click the center hub to play/pause.
-- **BPM Sync Mode** — Built-in onset autocorrelation BPM estimator (`tps-cava-bridge.py --bpm`) that syncs platter rotation to 1 full spin per 4 beats and pulses the active player rail LED on the beat.
+- **BPM Sync Mode** — Built-in onset autocorrelation BPM estimator (`tps-cava-bridge.py --bpm`) that syncs platter rotation to 1 full spin per 4 beats and pulses the active player key on the beat.
 - **Hardware OLED Display** — Smooth horizontal marquee, elapsed/total timestamps (`live` badge for streams, collapsed total for 1h+ tracks until scrubbing), cover-glass sheen, optional CRT scanlines, and click-to-focus via Hyprland IPC.
-- **2D Rolling Transitions & Multi-Player Rail** — Vertical slide when switching players (with automatic playback handoff) and horizontal slide when skipping tracks, paired with a scrollable left-side LED status rail.
+- **2D Rolling Transitions & Multi-Player Rail** — Vertical slide when switching players (with automatic playback handoff) and horizontal slide when skipping tracks, paired with a scrollable left-side rune key rail.
 - **Dual Optical Faders & Mode Pocket** — Tangent-aligned shuffle/repeat matte pads alongside twin ribbed lightpipe slots (interactive volume fader + live Cava VU meter) with an engraved 70% calibration hairline.
 - **Adaptive Finishes & Optional Phosphor Bloom** — Automatically switches between dark mirror chrome and silver satin steel to match your Omarchy theme, with configurable zero-offset Kitty-style glow.
 - **Optional Per-Tab Zen Browser Bridge** — Exposes individual Zen Browser media tabs as separate MPRIS players with per-tab volume, repeat, seeking, and tab focusing.
@@ -79,7 +79,8 @@ omarchy restart shell
 | Drag platter rim | Scrub track position (`30s` per revolution) |
 | Click center hub | Play / Pause |
 | Click OLED display | Focus active player window / raise Zen tab |
-| Left rail pills / `▲` `▼` | Switch active player (transfers playback if playing) |
+| Left-click a `ᚼ` key or `▲` `▼` | Switch active player (transfers playback if playing) |
+| Right-click a `ᚼ` key or `▲` `▼` | Select a player without changing playback. A paused player stays selected even while another player is playing. |
 | Bottom-right pocket pads | Toggle Shuffle / cycle Repeat (`None` → `Playlist` → `Track`) |
 | Volume fader (left slot) | Drag or scroll to set volume; right-click to mute/unmute |
 
@@ -103,17 +104,17 @@ All options are optional and go directly inside the widget's object entry in `~/
 
 | Option | Default | Values | Description |
 | :--- | :--- | :--- | :--- |
-| `platterSpeedMode` | `"fixed"` | `"fixed"`, `"bpm"` | Constant vinyl rotation (`"fixed"`) or live tempo-synced rotation + pulsing rail LED (`"bpm"`). |
+| `platterSpeedMode` | `"fixed"` | `"fixed"`, `"bpm"` | Constant vinyl rotation (`"fixed"`) or live tempo-synced rotation + pulsing key (`"bpm"`). |
 | `platterSpeed` | `200` | Number (`deg/s`) | Rotation speed in `"fixed"` mode (`200°/s` ≈ 33⅓ RPM), and fallback speed in `"bpm"` mode before tempo locks in. |
 | `platterHoverSpeed` | `96` | Number (`deg/s`) | Reduced rotation speed while hovering the platter in `"fixed"` mode (ignored in `"bpm"` mode). |
-| `deckScale` | `1.0` | `0.75` – `2.0` | Uniformly scales the `315×336` popup deck, typography, Canvas geometry, and popup padding. |
+| `deckScale` | `1.0` | `0.75` – `2.0` | Uniformly scales the `330×336` popup deck, typography, Canvas geometry, and popup padding. |
 | `bloom` | `false` | Boolean | Master toggle for zero-offset phosphor glow across the bar widget and popup. |
 | `bloomIntensity` | `1.0` | `0.0` – `2.0` | Scales glow opacity, blur spread, and solid-element bloom scale. `0` disables bloom. |
 | `bloomStatusBar` | `true` | Boolean | Glow behind the status-bar Cava waveform when `bloom` is enabled (disabled on light themes). |
 | `bloomOled` | `true` | Boolean | Glow behind OLED title and timestamp glyphs when `bloom` is enabled. |
 | `bloomFaders` | `true` | Boolean | Glow behind the volume and Cava lightpipe bars (luminance-gated on light themes). |
 | `bloomProgress` | `true` | Boolean | Glow behind the platter progress ring (disabled while scrubbing on light themes). |
-| `bloomRail` | `true` | Boolean | Glow behind active and background-playing rail LEDs (luminance-gated on light themes). |
+| `bloomRail` | `true` | Boolean | Glow behind the selected key (luminance-gated on light themes). |
 | `oledScanlines` | `true` | Boolean | Enables `2px`-pitch CRT scanlines over the OLED display. |
 | `hubFinish` | `"auto"` | `"auto"`, `"black"`, `"silver"` | Selects the center hub material: dark mirror chrome (`"black"`), satin steel (`"silver"`), or theme-matched (`"auto"`). |
 

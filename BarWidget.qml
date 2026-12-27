@@ -115,6 +115,7 @@ BarWidget {
   }
 
   // ---- MPRIS + PipeWire state ----
+  property string pinnedPlayerKey: ""
   property string preferredPlayerKey: ""
   property var playerStartedAt: ({})
   property int playSerial: 0
@@ -131,7 +132,15 @@ BarWidget {
     return list
   }
   readonly property var sourcePlayers: TpsModel.stablePlayers(rawPlayers)
-  readonly property var activePlayer: TpsModel.selectActivePlayer(sourcePlayers, preferredPlayerKey, playerStartedAt, playbackStreams)
+  readonly property var activePlayer: {
+    // A control-only selection takes precedence even while another source plays.
+    if (pinnedPlayerKey) {
+      for (var p of sourcePlayers) {
+        if (TpsModel.playerKey(p) === pinnedPlayerKey) return p
+      }
+    }
+    return TpsModel.selectActivePlayer(sourcePlayers, preferredPlayerKey, playerStartedAt, playbackStreams)
+  }
   readonly property bool hasPlayer: activePlayer !== null
   readonly property bool isPlaying: !!activePlayer && !!activePlayer.isPlaying
   readonly property bool allPaused: hasPlayer && !isPlaying
@@ -248,6 +257,7 @@ BarWidget {
       }
     }
 
+    if (pinnedPlayerKey && !alive[pinnedPlayerKey]) pinnedPlayerKey = ""
     if (preferredPlayerKey && !alive[preferredPlayerKey]) preferredPlayerKey = ""
     playSerial = serial
     playerStartedAt = next
@@ -284,12 +294,23 @@ BarWidget {
     if (activePlayer && activePlayer.canGoPrevious) activePlayer.previous()
   }
 
+  function selectPlayerOnly(targetPlayer) {
+    if (targetPlayer) pinnedPlayerKey = TpsModel.playerKey(targetPlayer)
+  }
+
   function selectPlayerTransfer(targetPlayer) {
     if (!targetPlayer) return
     var current = activePlayer
     var targetKey = TpsModel.playerKey(targetPlayer)
     var currentKey = TpsModel.playerKey(current)
+    // When browsing paused players there is no playback to hand off.
+    // Keep the new target selected instead of jumping to background audio.
+    if (pinnedPlayerKey && current && !current.isPlaying && !targetPlayer.isPlaying) {
+      selectPlayerOnly(targetPlayer)
+      return
+    }
     preferredPlayerKey = targetKey
+    pinnedPlayerKey = ""
     if (!current || targetKey === currentKey) return
 
     var currentWasPlaying = !!current.isPlaying
@@ -306,7 +327,7 @@ BarWidget {
     }
   }
 
-  function stepPlayer(delta) {
+  function stepPlayer(delta, controlOnly) {
     var list = sourcePlayers
     if (!list || list.length < 2) return
     var activeKey = TpsModel.playerKey(activePlayer)
@@ -315,7 +336,8 @@ BarWidget {
       if (TpsModel.playerKey(list[i]) === activeKey) { idx = i; break }
     }
     var nextIdx = (idx + delta + list.length) % list.length
-    selectPlayerTransfer(list[nextIdx])
+    if (controlOnly) selectPlayerOnly(list[nextIdx])
+    else selectPlayerTransfer(list[nextIdx])
   }
 
   // ---- Reliable workspace/window focus via Hyprland Lua IPC ----
@@ -775,20 +797,47 @@ BarWidget {
   // ---- PopupCard host ----
   property bool deckEverOpened: false
 
+  // PopupCard adds Style.gapsOut to its anchor. Place that anchor on the
+  // painted bar edge, keeping the widget center along the other axis.
+  TransformWatcher {
+    id: anchorWatcher
+    a: popup.anchorWindow ? popup.anchorWindow.contentItem : null
+    b: root
+  }
+
+  Item {
+    id: barEdge
+    readonly property point edge: {
+      const transform = anchorWatcher.transform
+      const window = popup.anchorWindow
+      if (!window || !root.bar) return Qt.point(0, 0)
+      const center = root.mapToItem(window.contentItem, root.width / 2, root.height / 2)
+      const side = root.bar.position
+      // PluginBarApi only exposes the nominal widget size. Elysium's
+      // actual bar window also includes its top inset and shadow.
+      if (root.vertical)
+        center.x = side === "right" ? 0 : window.width
+      else
+        center.y = side === "bottom" ? 0 : window.height
+      return root.mapFromItem(window.contentItem, center.x, center.y)
+    }
+    x: edge.x
+    y: edge.y
+  }
+
   PopupCard {
     id: popup
-    anchorItem: root
+    anchorItem: barEdge
     bar: root.bar
     owner: root
     open: root.opened
     padding: Math.round(Style.space(8) * root.deckScale)
-    borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Color.popups.border, 1)
 
     readonly property real horizontalContentInset: padding * 2
       + (typeof Border.left === "function" ? Border.left(borderSpec) : Border.top(borderSpec))
       + (typeof Border.right === "function" ? Border.right(borderSpec) : Border.bottom(borderSpec))
 
-    contentWidth: popup.fittedContentWidth(Math.round(Style.space(315) * root.deckScale) + horizontalContentInset)
+    contentWidth: popup.fittedContentWidth(Math.round(Style.space(330) * root.deckScale) + horizontalContentInset)
     contentHeight: popup.fittedContentHeight(Math.round(Style.space(336) * root.deckScale))
 
     Loader {
