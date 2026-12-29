@@ -827,6 +827,10 @@ BarWidget {
 
   PopupCard {
     id: popup
+    borderSpec: Border.flat(Qt.darker(Commons.Color.popups.border, 5), 2)
+    // Reserve room for the angled shadow in this tightly sized PopupWindow.
+    implicitWidth: contentWidth + 3
+    implicitHeight: contentHeight + 5
     anchorItem: barEdge
     bar: root.bar
     owner: root
@@ -839,6 +843,36 @@ BarWidget {
 
     contentWidth: popup.fittedContentWidth(Math.round(Style.space(330) * root.deckScale) + horizontalContentInset)
     contentHeight: popup.fittedContentHeight(Math.round(Style.space(336) * root.deckScale))
+
+    // Keep the two-pixel dark outer edge and paint the accent inside it.
+    Rectangle {
+      Binding {
+        target: deckLoader.parent.parent
+        property: "anchors.rightMargin"
+        value: 3
+      }
+      // PopupCard places its content holder directly inside the card.
+      Binding {
+        target: deckLoader.parent.parent
+        property: "anchors.bottomMargin"
+        value: 5
+      }
+      anchors.fill: parent
+      anchors.margins: -popup.padding
+      color: "transparent"
+      border.width: 2
+      border.color: Commons.Color.popups.border
+      Rectangle {
+        x: parent.width + 2; y: 3
+        width: 3; height: parent.height - 1
+        color: Qt.rgba(0, 0, 0, 0.5)
+      }
+      Rectangle {
+        x: 1; y: parent.height + 2
+        width: parent.width + 4; height: 5
+        color: Qt.rgba(0, 0, 0, 0.5)
+      }
+    }
 
     Loader {
       id: deckLoader

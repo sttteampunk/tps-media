@@ -42,72 +42,12 @@ Item {
   readonly property real accentChroma: Math.max(accentColor.r, accentColor.g, accentColor.b) - Math.min(accentColor.r, accentColor.g, accentColor.b)
   readonly property bool accentBloomAllowed: !isLightTheme || accentLuma >= 0.36 || (accentChroma >= 0.32 && accentLuma >= 0.20)
 
-  // OLED keeps phosphor bloom in light mode (pitch-black hardware OLED with white text);
+  // OLED keeps phosphor bloom in light mode (smoked hardware OLED with white text);
   // accent elements bloom in light mode only when accentColor is bright/vivid enough to avoid dark soot.
+  readonly property real oledGlow: Math.min(1, widget?.bloomIntensity ?? 1)
   readonly property bool bloomOled: !!(widget && widget.bloomOled)
   readonly property bool bloomFaders: !!(widget && widget.bloomFaders && accentBloomAllowed)
   readonly property bool bloomProgress: !!(widget && widget.bloomProgress && accentBloomAllowed)
-  readonly property bool bloomRail: !!(widget && widget.bloomRail && accentBloomAllowed)
-
-  // ---- Pure BPM clock for active key pulse (only runs in BPM mode while popup is open & playing) ----
-  property real bpmKeyLevel: 1.0
-  readonly property bool bpmClockActive: deck.popupOpen
-    && deck.isPlaying
-    && deck.bpmMode
-    && deck.detectedBpm >= 30
-    && deck.detectedBpm <= 300
-  readonly property int bpmPeriodMs: bpmClockActive
-    ? Math.max(200, Math.min(2000, Math.round(60000 / deck.detectedBpm)))
-    : 500
-
-  onBpmClockActiveChanged: {
-    if (!bpmClockActive) {
-      bpmBeatAnim.stop()
-      bpmResetAnim.restart()
-    } else {
-      bpmResetAnim.stop()
-    }
-  }
-
-  Timer {
-    id: bpmBeatTimer
-    running: deck.bpmClockActive
-    repeat: true
-    triggeredOnStart: true
-    interval: deck.bpmPeriodMs
-    onTriggered: {
-      bpmResetAnim.stop()
-      bpmBeatAnim.restart()
-    }
-  }
-
-  SequentialAnimation {
-    id: bpmBeatAnim
-    NumberAnimation {
-      target: deck
-      property: "bpmKeyLevel"
-      to: 1.0
-      duration: 40
-      easing.type: Easing.OutQuad
-    }
-    NumberAnimation {
-      target: deck
-      property: "bpmKeyLevel"
-      to: 0.40
-      duration: Math.max(110, Math.round(deck.bpmPeriodMs * 0.72))
-      easing.type: Easing.OutCubic
-    }
-  }
-
-  NumberAnimation {
-    id: bpmResetAnim
-    target: deck
-    property: "bpmKeyLevel"
-    to: 1.0
-    duration: Style.duration(160)
-    easing.type: Easing.OutCubic
-  }
-
   readonly property bool oledScanlines: !!(widget && widget.oledScanlines)
   readonly property string hubFinish: widget ? widget.hubFinish : "auto"
   readonly property bool hubLightMode: hubFinish === "silver" ? true : (hubFinish === "black" ? false : isLightTheme)
@@ -120,9 +60,9 @@ Item {
   readonly property color innerBg: isLightTheme ? Qt.rgba(0, 0, 0, 0.07) : Qt.rgba(0, 0, 0, 0.32)
   readonly property color borderNormal: Util.alpha(fg, isLightTheme ? 0.20 : 0.24)
 
-  // Pitch-black hardware OLED palette (matches real Silver TP-7 on light themes)
+  // Smoked hardware OLED palette (matches real Silver TP-7 on light themes)
   readonly property real oledRadius: 4
-  readonly property color oledBg: isLightTheme ? Qt.rgba(0.05, 0.05, 0.06, 0.94) : Qt.rgba(0, 0, 0, 0.42)
+  readonly property color oledBg: "#101113"
   readonly property color oledFg: isLightTheme ? Qt.rgba(0.95, 0.95, 0.96, 1.0) : fg
 
   readonly property real cornerRad: Style.cornerRadius
@@ -621,8 +561,6 @@ Item {
               selected: pill.isCurrent
               playing: pill.isBgPlaying
               uiScale: deck.uiScale
-              pulse: pill.isCurrent ? deck.bpmKeyLevel : 1
-              bloom: deck.bloomRail
             }
 
             MouseArea {
@@ -702,6 +640,8 @@ Item {
           isLightTheme: deck.isLightTheme
           hubLightMode: deck.hubLightMode
           bloomOled: deck.bloomOled
+          oledGlow: deck.oledGlow
+          oledScanlines: deck.oledScanlines
           fontFamily: deck.fontFamily
           cornerRad: deck.cornerRad
           topLeftRadius: deck.outerCornerRadius
@@ -759,27 +699,22 @@ Item {
             text: oledBox.lineText
           }
 
-          // Pass 1: Kitty-matched zero-offset phosphor glow behind OLED glyphs
-          MultiEffect {
-            z: 0
-            anchors.fill: oledContent
-            visible: deck.bloomOled
-            source: oledContent
-            autoPaddingEnabled: true
-            shadowEnabled: true
-            shadowHorizontalOffset: 0
-            shadowVerticalOffset: 0
-            shadowColor: deck.oledFg
-            shadowOpacity: deck.bloomShadowOpacity
-            blurMax: Math.max(10, deck.s(14))
-            shadowBlur: deck.bloomShadowBlurTight
-          }
-
-          // Sharp OLED marquee + timestamp layer
+          // One pass for the glyphs and their TX-S glow, with a plain
+          // text fallback on software renderers.
           Item {
             id: oledContent
             z: 1
             anchors.fill: parent
+            layer.enabled: deck.bloomOled && GraphicsInfo.api !== GraphicsInfo.Software
+            layer.effect: MultiEffect {
+              shadowEnabled: true
+              shadowHorizontalOffset: 0
+              shadowVerticalOffset: 0
+              shadowColor: deck.oledFg
+              shadowOpacity: deck.oledGlow
+              blurMax: 6
+              shadowBlur: 0.8
+            }
 
             Item {
               id: marqueeClip
@@ -925,32 +860,7 @@ Item {
             }
           }
 
-          // Pass 2: Subtle physical-pixel Kitty CRT scanlines slicing over OLED text & bloom
-          Canvas {
-            id: oledScanlineOverlay
-            z: 2
-            anchors.fill: parent
-            anchors.margins: 1
-            visible: deck.oledScanlines
-            Component.onCompleted: if (visible) requestPaint()
-            onVisibleChanged: if (visible) requestPaint()
-            onWidthChanged: if (visible) requestPaint()
-            onHeightChanged: if (visible) requestPaint()
-            onPaint: {
-              var ctx = getContext("2d")
-              ctx.reset()
-              const r = oledBox.radius - 1
-              ctx.beginPath()
-              ctx.roundedRect(0, 0, width, height, r, r)
-              ctx.clip()
-              ctx.fillStyle = "rgba(0, 0, 0, 0.24)"
-              for (var row = 1; row < height; row += 2) {
-                ctx.fillRect(0, row, width, 1)
-              }
-            }
-          }
-
-          // Pass 3: Stationary recessed OLED cover-glass sheen + directional rim
+          // Static scanlines and recessed glass above the moving marquee.
           OledGlassOverlay {
             z: 3
             anchors.fill: parent
@@ -958,7 +868,7 @@ Item {
             radius: oledBox.radius
             hovered: oledMouse.containsMouse
             tintColor: deck.accentColor
-            lightMode: deck.isLightTheme
+            scanlines: deck.oledScanlines
           }
 
           MouseArea {

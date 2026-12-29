@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import qs.Commons
 import "../TpsModel.js" as TpsModel
 
@@ -11,11 +12,13 @@ Rectangle {
   property color accentColor: "white"
   property color innerBg: Qt.rgba(0, 0, 0, 0.32)
   property color borderNormal: Qt.rgba(1, 1, 1, 0.24)
-  property color oledBg: Qt.rgba(0, 0, 0, 0.42)
+  property color oledBg: "#101113"
+  property bool oledScanlines: true
   property color oledFg: "white"
   property bool isLightTheme: false
   property bool hubLightMode: false
   property bool bloomOled: false
+  property real oledGlow: 1.0
   property string fontFamily: Style.font.family
   property real cornerRad: Style.cornerRadius
   required property real oledRadius
@@ -51,63 +54,77 @@ Rectangle {
     color: snapCard.oledBg
     border.width: 0
 
-    Text {
-      anchors.top: parent.top
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.topMargin: snapCard.s(3)
-      anchors.leftMargin: snapCard.s(6)
-      anchors.rightMargin: snapCard.s(6)
-      text: snapCard.snap.lineText
-      textFormat: Text.PlainText
-      elide: Text.ElideRight
-      color: snapCard.oledFg
-      font.family: snapCard.fontFamily
-      font.pixelSize: Math.max(8, snapCard.s(10))
-      font.bold: true
-    }
-
-    Row {
-      anchors.bottom: parent.bottom
-      anchors.left: parent.left
-      anchors.bottomMargin: snapCard.s(3)
-      anchors.leftMargin: snapCard.s(6)
-      spacing: 0
+    Item {
+      anchors.fill: parent
+      layer.enabled: snapCard.bloomOled && GraphicsInfo.api !== GraphicsInfo.Software
+      layer.effect: MultiEffect {
+        shadowEnabled: true
+        shadowHorizontalOffset: 0
+        shadowVerticalOffset: 0
+        shadowColor: snapCard.oledFg
+        shadowOpacity: snapCard.oledGlow
+        blurMax: 6
+        shadowBlur: 0.8
+      }
 
       Text {
-        visible: !snapCard.snap.isLive && !snapCard.snap.isLong
-        text: TpsModel.formatTime(snapCard.snap.shownPos)
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.topMargin: snapCard.s(3)
+        anchors.leftMargin: snapCard.s(6)
+        anchors.rightMargin: snapCard.s(6)
+        text: snapCard.snap.lineText
         textFormat: Text.PlainText
+        elide: Text.ElideRight
         color: snapCard.oledFg
         font.family: snapCard.fontFamily
         font.pixelSize: Math.max(8, snapCard.s(10))
+        font.bold: true
       }
 
-      Text {
-        visible: !snapCard.snap.isLive && !snapCard.snap.isLong && snapCard.snap.trackLen > 0
-        text: "/" + TpsModel.formatTime(snapCard.snap.trackLen)
-        textFormat: Text.PlainText
-        color: Util.alpha(snapCard.oledFg, snapCard.bloomOled ? 0.34 : 0.50)
-        font.family: snapCard.fontFamily
-        font.pixelSize: Math.max(8, snapCard.s(10))
-      }
+      Row {
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.bottomMargin: snapCard.s(3)
+        anchors.leftMargin: snapCard.s(6)
+        spacing: 0
 
-      Text {
-        visible: !snapCard.snap.isLive && snapCard.snap.isLong
-        text: TpsModel.formatTime(snapCard.snap.trackLen)
-        textFormat: Text.PlainText
-        color: Util.alpha(snapCard.oledFg, snapCard.bloomOled ? 0.38 : 0.55)
-        font.family: snapCard.fontFamily
-        font.pixelSize: Math.max(8, snapCard.s(10))
-      }
+        Text {
+          visible: !snapCard.snap.isLive && !snapCard.snap.isLong
+          text: TpsModel.formatTime(snapCard.snap.shownPos)
+          textFormat: Text.PlainText
+          color: snapCard.oledFg
+          font.family: snapCard.fontFamily
+          font.pixelSize: Math.max(8, snapCard.s(10))
+        }
 
-      Text {
-        visible: !!snapCard.snap.isLive
-        text: "live"
-        textFormat: Text.PlainText
-        color: Util.alpha(snapCard.oledFg, snapCard.bloomOled ? 0.34 : 0.50)
-        font.family: snapCard.fontFamily
-        font.pixelSize: Math.max(8, snapCard.s(10))
+        Text {
+          visible: !snapCard.snap.isLive && !snapCard.snap.isLong && snapCard.snap.trackLen > 0
+          text: "/" + TpsModel.formatTime(snapCard.snap.trackLen)
+          textFormat: Text.PlainText
+          color: Util.alpha(snapCard.oledFg, snapCard.bloomOled ? 0.34 : 0.50)
+          font.family: snapCard.fontFamily
+          font.pixelSize: Math.max(8, snapCard.s(10))
+        }
+
+        Text {
+          visible: !snapCard.snap.isLive && snapCard.snap.isLong
+          text: TpsModel.formatTime(snapCard.snap.trackLen)
+          textFormat: Text.PlainText
+          color: Util.alpha(snapCard.oledFg, snapCard.bloomOled ? 0.38 : 0.55)
+          font.family: snapCard.fontFamily
+          font.pixelSize: Math.max(8, snapCard.s(10))
+        }
+
+        Text {
+          visible: !!snapCard.snap.isLive
+          text: "live"
+          textFormat: Text.PlainText
+          color: Util.alpha(snapCard.oledFg, snapCard.bloomOled ? 0.34 : 0.50)
+          font.family: snapCard.fontFamily
+          font.pixelSize: Math.max(8, snapCard.s(10))
+        }
       }
     }
 
@@ -118,7 +135,7 @@ Rectangle {
       radius: snapCard.oledRadius
       hovered: false
       tintColor: snapCard.accentColor
-      lightMode: snapCard.isLightTheme
+      scanlines: snapCard.oledScanlines
     }
   }
 
